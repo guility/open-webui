@@ -195,13 +195,13 @@ _MARKDOWN_TOKEN = re.compile(
 
 
 def _markdown(text, asset=None):
-    references = {m['label'].casefold(): m['url'] for m in _MARKDOWN_TOKEN.finditer(text) if m['label']}
+    references = {m['label'].strip().casefold(): m['url'] for m in _MARKDOWN_TOKEN.finditer(text) if m['label']}
     last = 0
     for match in _MARKDOWN_TOKEN.finditer(text):
         if match['html']:
             parts = _markup(match[0], asset)
         elif match['alt'] is not None:
-            src_url = match['path'] or match['src'] or references.get((match['ref'] or match['alt']).casefold())
+            src_url = match['path'] or match['src'] or references.get((match['ref'] or match['alt']).strip().casefold())
             if not src_url:
                 continue
             if src_url.lower().startswith('data:'):

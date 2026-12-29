@@ -627,6 +627,7 @@ async def test_indexed_quote_needs_explicit_version_and_range(chat, element):
 @pytest.mark.parametrize(
     'markup',
     [
+        '![A][ one ] ![B][two] ![C]\n[one]: a.png\n[ two ]: b.png\n[ C ]: c.png',
         '![A](a.png) <img alt="X" src="b.png"> ![C][third]\n[third]: c.png',
         '![A](a.png "caption") ![B](b.png) ![C]\n[C]: c.png',
         "![A](<a.png> 'caption') ![B][] ![C]\r\n[B]: b.png 'title'\r\n[c]: <c.png>",

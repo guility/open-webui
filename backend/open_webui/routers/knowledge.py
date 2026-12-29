@@ -2815,6 +2815,9 @@ async def reset_knowledge_by_id(
     if managed or not ENABLE_KNOWLEDGE_FILE_RETENTION:
         files = await Knowledges.get_files_by_id(id, db=db, strict=managed)
 
+    # A partially migrated native knowledge base can still contain managed files.
+    # Resolve their removal policy before clearing any vectors.
+    to_delete = await _prepare_file_removals(knowledge, files, user, db, delete_files=True, batch=True)
     if not is_external_knowledge(knowledge):
         try:
             await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=id)
@@ -2822,7 +2825,6 @@ async def reset_knowledge_by_id(
             log.debug(e)
             pass
 
-    to_delete = await _prepare_file_removals(knowledge, files, user, db, delete_files=True, batch=True)
     for file in files:
         if file.id in to_delete:
             await _delete_local_file_resource(file, db)

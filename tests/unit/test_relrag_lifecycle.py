@@ -825,3 +825,19 @@ async def test_read_only_blocks_deletion_of_a_shared_file_from_native_knowledge(
     assert error.value.status_code == 409
     assert item.id in state.records and ('kb', item.id) in state.links
     state.remote.assert_not_awaited()
+
+
+async def test_reset_after_partial_migration_preserves_native_vectors_on_denial(state, read_only, monkeypatch):
+    item = await upload(state, knowledge_id='kb')
+    native = state.kb.model_copy(update={'meta': {}})
+    monkeypatch.setattr(Knowledges, 'get_knowledge_by_id', AsyncMock(return_value=native))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[item]))
+    monkeypatch.setattr(Knowledges, 'reset_knowledge_by_id', AsyncMock())
+    monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', False)
+    read_only()
+    with pytest.raises(HTTPException) as error:
+        await knowledge.reset_knowledge_by_id(None, 'kb', True, USER, state.db)
+    assert error.value.status_code == 409
+    knowledge.ASYNC_VECTOR_DB_CLIENT.delete_collection.assert_not_awaited()
+    Knowledges.reset_knowledge_by_id.assert_not_awaited()
+    assert ('kb', item.id) in state.links and item.id in state.records
