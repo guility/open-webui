@@ -2,7 +2,7 @@
 
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -104,3 +104,90 @@ async def test_restore_fails_closed_without_resurrecting_file(db, case):
     assert not await db.scalar(select(KnowledgeFile))
     if case != 'offline':
         relrag_obo.delete_relrag_file_reference.assert_not_awaited()
+
+
+@pytest.mark.parametrize('move', [False, True])
+async def test_directory_http_preserves_other_knowledge_and_allows_restore_to_parent(db, monkeypatch, move):
+    import httpx
+    from fastapi import FastAPI
+    from open_webui.internal import db as database
+
+    monkeypatch.setattr(database, 'DATABASE_ENABLE_SESSION_SHARING', True)
+    monkeypatch.setattr(knowledge, 'RELRAG_MANAGED_STORAGE', True)
+    monkeypatch.setattr(knowledge, 'publish_event', AsyncMock())
+    monkeypatch.setattr(knowledge.Storage, 'delete_file', Mock())
+    monkeypatch.setattr(relrag_obo, 'sync_relrag_knowledge_memberships', AsyncMock())
+    until = int(time.time()) + 45 * 86400
+    relrag_obo.delete_relrag_file_reference.return_value = until
+    for name, parent in [('parent', None), ('folder', 'parent'), ('nested', 'folder')]:
+        db.add(KnowledgeDirectory(id=name, knowledge_id='kb', name=name, parent_id=parent, user_id='uploader', **TIMES))
+    for name in ('last', 'shared', 'sibling'):
+        db.add(
+            File(
+                id=name,
+                user_id='uploader',
+                filename=f'{name}.txt',
+                path=f's3://bucket/blobs/{name}',
+                meta={'relrag_managed': True},
+                **TIMES,
+            )
+        )
+    for base, file_id, folder in (
+        ('kb', 'last', 'nested'),
+        ('kb', 'shared', 'folder'),
+        ('other', 'shared', None),
+        ('kb', 'sibling', 'parent'),
+    ):
+        db.add(
+            KnowledgeFile(
+                id=f'{base}-{file_id}',
+                knowledge_id=base,
+                file_id=file_id,
+                directory_id=folder,
+                user_id='uploader',
+                **TIMES,
+            )
+        )
+    await db.commit()
+
+    async def links():
+        db.expire_all()
+        return set(
+            (
+                await db.execute(select(KnowledgeFile.knowledge_id, KnowledgeFile.file_id, KnowledgeFile.directory_id))
+            ).all()
+        )
+
+    app = FastAPI()
+    app.include_router(knowledge.router, prefix='/api/v1/knowledge')
+    app.dependency_overrides[knowledge.get_async_session] = lambda: db
+    app.dependency_overrides[knowledge.get_verified_user] = lambda: EDITOR
+    prefix = '/api/v1/knowledge/kb'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.delete(f'{prefix}/dirs/folder/delete', params={'move_files': move})
+        assert response.status_code == 200 and response.json()['status'] is True
+        assert set(response.json()['file_ids']) == (set() if move else {'last', 'shared'})
+        assert set(await db.scalars(select(KnowledgeDirectory.id))) == {'parent'}
+        kept = {('other', 'shared', None), ('kb', 'sibling', 'parent')}
+        if move:
+            assert await links() == kept | {('kb', 'last', 'parent'), ('kb', 'shared', 'parent')}
+            relrag_obo.delete_relrag_file_reference.assert_not_awaited()
+            relrag_obo.sync_relrag_knowledge_memberships.assert_not_awaited()
+            assert not await db.get(RetainedFile, 'last')
+            return
+
+        assert await links() == kept
+        assert not await db.get(File, 'last')
+        assert await db.get(File, 'shared')
+        assert (await db.get(RetainedFile, 'last')).expires_at == until
+        relrag_obo.delete_relrag_file_reference.assert_awaited_once_with(
+            'last', EDITOR, mode='trash', knowledge_id='kb', keep_blob=False
+        )
+        relrag_obo.sync_relrag_knowledge_memberships.assert_awaited_once_with(
+            'kb', ['shared'], EDITOR, operation='remove'
+        )
+        response = await client.post(f'{prefix}/file/restore', json={'file_id': 'last', 'directory_id': 'parent'})
+        assert response.status_code == 200
+        assert await links() == kept | {('kb', 'last', 'parent')}
+        assert not await db.get(RetainedFile, 'last')
+        assert (await db.get(File, 'last')).user_id == 'uploader'

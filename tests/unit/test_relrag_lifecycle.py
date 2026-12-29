@@ -841,3 +841,114 @@ async def test_reset_after_partial_migration_preserves_native_vectors_on_denial(
     knowledge.ASYNC_VECTOR_DB_CLIENT.delete_collection.assert_not_awaited()
     Knowledges.reset_knowledge_by_id.assert_not_awaited()
     assert ('kb', item.id) in state.links and item.id in state.records
+
+
+@pytest.fixture
+def directory(state, monkeypatch):
+    monkeypatch.setattr(Knowledges, 'get_directory_by_id', AsyncMock(return_value=SimpleNamespace(knowledge_id='kb')))
+    monkeypatch.setattr(Knowledges, 'delete_directory', AsyncMock(return_value=True))
+
+    async def contents(knowledge_id, directory_id, **kwargs):
+        return [state.records[f] for k, f in sorted(state.links) if k == knowledge_id]
+
+    monkeypatch.setattr(Knowledges, 'get_files_by_id_and_directory_id', AsyncMock(side_effect=contents))
+
+    async def remove(user=USER, *, move=False, sync=False):
+        if sync:
+            form = knowledge.SyncCleanupForm(file_ids=[], dir_ids=['dir'])
+            return await knowledge.sync_knowledge_cleanup('kb', form, user, state.db)
+        return await knowledge.delete_knowledge_directory(None, 'kb', 'dir', move, user, state.db)
+
+    return remove
+
+
+@pytest.mark.parametrize('editor,retention,sync', [(False, False, False), (True, True, False), (True, False, True)])
+async def test_directory_uses_delegated_trash_for_the_last_link(state, directory, monkeypatch, editor, retention, sync):
+    file = await upload(state, knowledge_id='kb')
+    actor = SimpleNamespace(id='editor', role='user') if editor else USER
+    monkeypatch.setattr(knowledge.AccessGrants, 'has_access', AsyncMock(return_value=True))
+    monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', retention)
+
+    async def restricted(ref, user, *, mode, **kwargs):
+        if mode != 'trash':
+            req = httpx.Request('DELETE', 'https://example.test')
+            raise httpx.HTTPStatusError('Denied', request=req, response=httpx.Response(403, request=req))
+        return 2100000000
+
+    state.remote.side_effect = restricted
+    result = await directory(actor, sync=sync)
+    assert result['status'] is True
+    if not sync:
+        assert result['file_ids'] == [file.id]
+    state.remote.assert_awaited_once_with(file.id, actor, mode='trash', knowledge_id='kb', keep_blob=False)
+    state.sync.assert_not_awaited()
+    assert not state.links and not state.records
+    saved = state.db.add.call_args.args[0]
+    assert saved.file_id == file.id and saved.knowledge_id == 'kb' and saved.expires_at == 2100000000
+    assert saved.snapshot['user_id'] == USER.id
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+@pytest.mark.parametrize('status', [403, 409, 503])
+async def test_directory_retry_after_partial_failure_preserves_the_shared_copy(state, directory, status):
+    shared, last = sorted(
+        [await upload(state, knowledge_id='kb'), await upload(state, knowledge_id='kb')], key=lambda item: item.id
+    )
+    state.links.add(('other', shared.id))
+    request = httpx.Request('DELETE', 'https://example.test')
+    state.remote.side_effect = httpx.HTTPStatusError(
+        'upstream detail', request=request, response=httpx.Response(status, request=request)
+    )
+    with pytest.raises(HTTPException) as error:
+        await directory()
+    assert error.value.status_code == status and 'upstream detail' not in error.value.detail
+    assert state.links == {('other', shared.id), ('kb', last.id)}
+    assert set(state.records) == {shared.id, last.id}
+    Knowledges.delete_directory.assert_not_called()
+    state.db.add.assert_not_called()
+    state.remote.reset_mock(side_effect=True)
+    state.remote.return_value = 2100000000
+    assert (await directory())['file_ids'] == [last.id]
+    state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
+    # RelRAG tracks the remaining managed reference itself.
+    state.remote.assert_awaited_once_with(last.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
+    assert set(state.records) == {shared.id} and state.links == {('other', shared.id)}
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+@pytest.mark.parametrize('move', [False, True])
+async def test_directory_empty_or_move_to_parent_does_not_remove_memberships(state, directory, move):
+    if move:
+        await upload(state, knowledge_id='kb')
+    before = set(state.links)
+    assert (await directory(move=move)) == {'status': True, 'file_ids': []}
+    assert state.links == before
+    Knowledges.delete_directory.assert_awaited_once()
+    # A newly arriving file was never part of the original selection.
+    assert Knowledges.delete_directory.await_args.kwargs['move_files_to_parent'] is True
+    state.sync.assert_not_awaited()
+    state.remote.assert_not_awaited()
+    state.db.add.assert_not_called()
+
+
+@pytest.mark.parametrize('role', ['user', 'admin'])
+async def test_directory_requires_current_editor_before_delegation(state, directory, monkeypatch, role):
+    item = await upload(state, knowledge_id='kb')
+    monkeypatch.setattr(knowledge, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    with pytest.raises(HTTPException) as error:
+        await directory(SimpleNamespace(id='other', role=role))
+    assert error.value.status_code == 403
+    assert state.links == {('kb', item.id)}
+    state.sync.assert_not_awaited()
+    state.remote.assert_not_awaited()
+    Knowledges.delete_directory.assert_not_called()
+
+
+async def test_directory_from_another_base_is_never_processed(state, directory):
+    Knowledges.get_directory_by_id.return_value = SimpleNamespace(knowledge_id='elsewhere')
+    with pytest.raises(HTTPException) as error:
+        await directory()
+    assert error.value.status_code == 404
+    Knowledges.get_files_by_id_and_directory_id.assert_not_called()
+    Knowledges.delete_directory.assert_not_called()
+    state.remote.assert_not_awaited()

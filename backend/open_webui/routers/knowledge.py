@@ -182,6 +182,8 @@ async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bo
                     raise HTTPException(500, 'Failed to detach file from knowledge base.')
         elif managed:
             await relrag_memberships.change(knowledge.id, user, 'remove', [file.id])
+            if batch and not await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, file.id, db=db):
+                raise HTTPException(500, 'Failed to detach file from knowledge base.')
         elif delete_files and await _prepare_file_deletion(knowledge.id, file, user, db):
             to_delete.add(file.id)
     return to_delete
@@ -3044,7 +3046,9 @@ async def sync_knowledge_cleanup(
         if is_relrag_managed_knowledge(knowledge):
             contents = await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
         retired = await _prepare_file_removals(knowledge, contents, user, db, delete_files=False, batch=True)
-        if not await Knowledges.delete_directory(dir_id, move_files_to_parent=False, db=db):
+        if not await Knowledges.delete_directory(
+            dir_id, move_files_to_parent=is_relrag_managed_knowledge(knowledge), db=db
+        ):
             raise HTTPException(500, 'Failed to delete directory.')
         for file in contents:
             if file.id in retired and not await _delete_local_file_resource(file, db):
@@ -3400,9 +3404,11 @@ async def delete_knowledge_directory(
         knowledge, files, user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION, batch=True
     )
 
+    # Every selected managed link is already detached. Preserve new uploads
+    # that arrived while RelRAG was confirming the individual removals.
     success = await Knowledges.delete_directory(
         directory_id=dir_id,
-        move_files_to_parent=move_files,
+        move_files_to_parent=move_files or is_relrag_managed_knowledge(knowledge),
         db=db,
     )
     if not success:
