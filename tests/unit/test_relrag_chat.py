@@ -397,3 +397,28 @@ async def test_inline_and_tool_citations_preserve_the_same_target_under_bypass(s
     private.side_effect = HTTPException(503, 'Unavailable')
     with pytest.raises(relrag_chat.KnowledgeSearchUnavailable):
         await builtin.query_chat_files('question', **args)
+
+
+async def test_full_managed_files_keep_separate_citations_and_locations(monkeypatch):
+    docs = {key: SimpleNamespace(id=key, filename='same.pdf', meta={'relrag_managed': True}) for key in ('a', 'b')}
+    monkeypatch.setattr(utils.Files, 'get_file_by_id', AsyncMock(side_effect=docs.get))
+    monkeypatch.setattr(utils.Config, 'get_many', AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        utils.external, 'resolve_relrag_file_knowledge', AsyncMock(return_value=(True, SimpleNamespace(id='kb')))
+    )
+    monkeypatch.setattr(utils.relrag_obo, 'get_relrag_indexed_text', AsyncMock(return_value='Start end'))
+    window = AsyncMock(
+        return_value={
+            'passages': [
+                {**PART, 'start': 0, 'content': 'Start'},
+                {**PART, 'start': 6, 'chunk_id': 'p13', 'content': 'end', 'location': {**LOCATION, 'page': 13}},
+            ]
+        }
+    )
+    monkeypatch.setattr(utils.relrag_obo, 'get_relrag_file_view', window)
+    items = [{'type': 'file', 'id': key, 'context': 'full'} for key in docs]
+    sources = await utils.get_sources_from_items(REQUEST, items, ['q'], None, 2, None, 1, 0, 0, False, user=USER)
+    assert [s['document'] for s in sources] == [['Start ', 'end'], ['Start ', 'end']]
+    assert [m['source'] for s in sources for m in s['metadata']] == ['kb:a:p12', 'kb:a:p13', 'kb:b:p12', 'kb:b:p13']
+    assert [m['location']['page'] for s in sources for m in s['metadata']] == [12, 13, 12, 13]
+    window.assert_awaited_with('b', USER, 'passages', window={'start': 0, 'end': 9, 'knowledge_id': 'kb'})

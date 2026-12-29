@@ -26,7 +26,7 @@ def _inline(value):
         )
 
 
-def _markup(text):
+def _markup(text, asset=None):
     from bs4 import BeautifulSoup, NavigableString
 
     page = BeautifulSoup(text, 'html.parser')
@@ -40,7 +40,11 @@ def _markup(text):
             if any(rows):
                 yield 'rows', rows_of([r for r in rows if r])
         elif node.name == 'img':
-            yield from _inline(node.get('src', ''))
+            uri = node.get('src', '')
+            if asset and not uri.lower().startswith('data:'):
+                yield from asset(uri)
+            else:
+                yield from _inline(uri)
         elif node.name == 'svg':
             yield 'svg', str(node).encode()
         elif type(node) is NavigableString and node.strip():
@@ -159,7 +163,12 @@ def _eml(raw):
 
 
 def _text(raw, ext):
-    text = raw.decode('utf-8-sig')
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        if ext != 'txt':
+            raise
+        text = raw.decode('cp1251')
     if ext in ('md', 'markdown'):
         start = 0
         for match in re.finditer(r'!\[[^\]]*\]\((data:image/[^)]+)\)', text):
@@ -172,6 +181,94 @@ def _text(raw, ext):
         yield 'text', text
 
 
+def _archive_assets(raw, epub):
+    import posixpath
+    from urllib.parse import unquote, urlsplit
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as src:
+        names = src.namelist()
+        if len(names) > 5000 or len(set(names)) != len(names) or sum(f.file_size for f in src.filelist) > 128 * 1024**2:
+            raise ValueError('Invalid or oversized source archive')
+        budget = 64 * 1024**2
+
+        def asset(uri):
+            nonlocal budget
+            url = urlsplit(uri)
+            path = unquote(url.path)
+            if url.scheme or url.netloc or path.startswith('/') or '\\' in path:
+                return
+            key = posixpath.normpath(posixpath.join(directory, path))
+            if key.startswith('../') or key not in src.NameToInfo:
+                return
+            suffix = Path(key).suffix.lower()[1:]
+            if suffix not in PICTURES | {'svg'}:
+                return
+            budget -= src.getinfo(key).file_size
+            if budget < 0:
+                raise ValueError('Image budget exceeded')
+            yield ('svg' if suffix == 'svg' else 'image'), src.read(key)
+
+        for name in names:
+            if not name.lower().endswith(('.xhtml', '.htm', '.html') if epub else ('.md', '.markdown')):
+                continue
+            directory = posixpath.dirname(name)
+            text = src.read(name).decode('utf-8-sig')
+            if epub:
+                yield from _markup(text, asset)
+                continue
+            last = 0
+            for match in re.finditer(r'!\[[^\]]*\]\(([^)]+)\)', text):
+                if match.start() > last:
+                    yield 'text', text[last : match.start()]
+                src_url = match[1].strip().strip('<>')
+                yield from (_inline(src_url) if src_url.startswith('data:') else asset(src_url))
+                last = match.end()
+            if text[last:]:
+                yield 'text', text[last:]
+
+
+def _fictionbook(raw):
+    from lxml import etree
+
+    root = etree.fromstring(raw, parser=etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
+    binaries = {node.get('id'): node for node in root.iter('{*}binary') if node.get('id')}
+    remaining = 64 * 1024**2
+    for body in root.iter('{*}body'):
+        for node in body.iter():
+            if not isinstance(node.tag, str):
+                continue
+            if etree.QName(node.tag).localname == 'image':
+                ref = node.get('{http://www.w3.org/1999/xlink}href') or node.get('href', '')
+                item = binaries.get(ref[1:]) if ref.startswith('#') else None
+                if item is not None and item.text:
+                    remaining -= len(item.text)
+                    if remaining < 0:
+                        raise ValueError('Image budget exceeded')
+                    yield from _inline('data:' + item.get('content-type', '') + ';base64,' + item.text)
+            elif etree.QName(node.tag).localname == 'p':
+                text = ''.join(node.itertext()).strip()
+                if text:
+                    yield 'text', text
+
+
+def _tiff_frames(raw):
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(raw), formats=['TIFF']) as source:
+        remaining = 64_000_000
+        if source.n_frames > 128:
+            raise ValueError('Too many TIFF frames')
+        for index in range(source.n_frames):
+            source.seek(index)
+            pixels = source.width * source.height
+            remaining -= pixels
+            if pixels > 25_000_000 or remaining < 0:
+                raise ValueError('TIFF pixel budget exceeded')
+            output = io.BytesIO()
+            ImageOps.exif_transpose(source).convert('RGB').save(output, 'PNG')
+            yield 'image', output.getvalue()
+
+
 def _elements(name, raw, focus=False):
     ext = Path(name).suffix.lower().lstrip('.')
     if ext in ('docx', 'xlsx', 'pptx'):
@@ -179,6 +276,12 @@ def _elements(name, raw, focus=False):
             if len(src.filelist) > 5000 or sum(f.file_size for f in src.filelist) > 128 * 1024**2:
                 raise ValueError('Source archive too large')
         yield from {'docx': _word, 'xlsx': _sheets, 'pptx': _slides}[ext](raw)
+    elif ext in ('zip', 'epub'):
+        yield from _archive_assets(raw, ext == 'epub')
+    elif ext == 'fb2':
+        yield from _fictionbook(raw)
+    elif ext in ('tif', 'tiff'):
+        yield from _tiff_frames(raw)
     elif ext in PICTURES:
         yield 'image', raw
     elif ext == 'svg':
@@ -200,13 +303,18 @@ def _inventory(info, archive):
     if 'elements' not in info:
         keys = {}
         counts = Counter()
-        elements = _elements(info['name'], archive.read(info['slot']), focus='locations' in info)
+        converted = info.get('converted')
+        elements = _elements(
+            info['name'] + ('x' if converted else ''),
+            archive.read(converted or info['slot']),
+            focus='locations' in info,
+        )
         for kind, value, *coordinates in elements:
             label = {'rows': 'table', 'svg': 'image'}.get(kind, kind)
             counts[label] += 1
             key = f'{label}:{counts[label]}'
             keys[key] = (kind, value)
-            if coordinates and 'locations' in info:
+            if coordinates and 'locations' in info and not converted:
                 info['locations'][key] = coordinates[0]
             if len(keys) > 10000:
                 raise ValueError('Too many source elements')
@@ -258,6 +366,11 @@ def select(job, archive, block):
         text = _indexed(info, archive)
         if not text:
             raise ValueError('No RelRAG text available')
+        if 'reference' in info and block.get('cite_only') not in (True, 'true'):
+            if not all(k in block for k in ('version', 'start', 'end')):
+                raise ValueError('Choose a version and explicit start and end for an indexed quotation')
+            if int(block['start']) == 0 and int(block['end']) == len(text):
+                raise ValueError('Choose a passage instead of the complete index')
         selected = [('text', text)]
     else:
         entries = _inventory(info, archive)

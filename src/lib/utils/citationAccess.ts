@@ -1,3 +1,17 @@
+export function watchFileAccess(
+	base: string, fileId: string, token: () => string | null | undefined, revoke: () => void
+) {
+	const url = `${base}/files/${encodeURIComponent(fileId)}/citation-access`;
+	return watchCitation(async (signal) => {
+		const access = token();
+		const response = await fetch(url, {
+			method: 'HEAD', cache: 'no-store', redirect: 'error', signal,
+			headers: access ? { Authorization: `Bearer ${access}` } : {}
+		});
+		return response.status === 204;
+	}, revoke);
+}
+
 /** A failed check permanently retires this snapshot, including pending download callbacks. */
 export function watchCitation(probe: (signal: AbortSignal) => Promise<boolean>, revoke: () => void) {
 	let stopped = false;

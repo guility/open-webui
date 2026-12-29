@@ -68,6 +68,7 @@ async def test_live_citation_probe_rechecks_read_permission_and_removal(monkeypa
     monkeypatch.setattr(files, 'S3_BUCKET_NAME', 'bucket')
     monkeypatch.setattr(files.Files, 'get_file_by_id', AsyncMock(return_value=current))
     monkeypatch.setattr(files, 'has_access_to_file', AsyncMock(side_effect=[True, False]))
+    monkeypatch.setattr(relrag_obo, 'get_relrag_file_view', AsyncMock(return_value={'status': 'ready'}))
     first = await files.citation_access('file', EDITOR, None)
     assert first.status_code == 204 and first.headers['cache-control'] == 'private, no-store'
     assert (await files.citation_access('file', EDITOR, None)).status_code == 404

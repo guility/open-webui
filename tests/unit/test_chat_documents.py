@@ -316,7 +316,8 @@ async def test_click_exact_relrag_quote_rechecks_reader_and_version(chat, monkey
     from open_webui.routers import files as routes
 
     source = chat.add('Protocol.txt', b'original', indexed='BEFORE<quote>AFTER')
-    item = {'source': source.id, 'element': 'indexed', 'start': 6, 'end': 13}
+    info = await chat.call(builtin.list_document_elements, source=source.id)
+    item = {'source': source.id, 'element': 'indexed', 'start': 6, 'end': 13, 'version': info['version']}
     card, output = await chat.make(
         'html',
         [item, item, {'source': source.id, 'element': 'text:1'}],
@@ -603,3 +604,73 @@ async def test_bitmap_as_svg_has_links_and_remains_reusable(chat):
     _, output = await chat.make('png', [{'source': vector.id}])
     with Image.open(output.path) as picture:
         assert picture.size == (34, 26) and picture.convert('RGB').getpixel((10, 10))[0] == 146
+
+
+@pytest.mark.asyncio
+async def test_indexed_quote_needs_explicit_version_and_range(chat):
+    text = 'Before quote after'
+    doc = chat.add('notes.txt', text.encode(), indexed=text)
+    info = await chat.call(builtin.list_document_elements, source=doc.id)
+    block = {'source': doc.id, 'element': 'indexed'}
+    for opts in (
+        {},
+        {'start': 7, 'end': 12},
+        {'version': info['version']},
+        {'version': info['version'], 'start': 0, 'end': len(text)},
+    ):
+        assert 'error' in await chat.call(
+            builtin.create_document, format='md', title='Excerpt', blocks=[{**block, **opts}]
+        )
+
+
+def test_text_catalog_reads_legacy_cyrillic():
+    from open_webui.utils.document_elements import _elements
+
+    assert list(_elements('notes.txt', 'Цитата'.encode('cp1251'))) == [('text', 'Цитата')]
+
+
+@pytest.mark.parametrize('ext', ['zip', 'epub', 'fb2', 'tiff'])
+def test_catalog_includes_embedded_images_in_order(ext):
+    import base64
+    from PIL import Image
+    from open_webui.utils.document_elements import _elements
+
+    buf = io.BytesIO()
+    Image.new('RGB', (3, 2), 'blue').save(buf, 'PNG')
+    image = buf.getvalue()
+    if ext == 'fb2':
+        data = base64.b64encode(image).decode()
+        raw = f'<FictionBook xmlns:x="http://www.w3.org/1999/xlink"><body><p>A</p><image x:href="#p"/><p>B</p></body><binary id="p" content-type="image/png">{data}</binary></FictionBook>'.encode()
+    elif ext == 'tiff':
+        stream = io.BytesIO()
+        Image.new('RGB', (3, 2), 'blue').save(
+            stream, 'TIFF', save_all=True, append_images=[Image.new('RGB', (3, 2), 'red')]
+        )
+        parts = list(_elements('scan.tiff', stream.getvalue()))
+        assert len(parts) == 2 and Image.open(io.BytesIO(parts[1][1])).getpixel((0, 0))[0] == 255
+        return
+    else:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as z:
+            z.writestr('media/x.png', image)
+            z.writestr('media/unreferenced.png', b'unlisted')
+            if ext == 'epub':
+                z.writestr('book/p.xhtml', '<p>A</p><img src="../media/x.png"><p>B</p>')
+            else:
+                z.writestr('book/p.md', 'A![slide](../media/x.png)B')
+        raw = stream.getvalue()
+    assert list(_elements('book.' + ext, raw)) == [('text', 'A'), ('image', image), ('text', 'B')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ext', ['doc', 'xls'])
+async def test_legacy_sources_reuse_authorized_office_conversion(chat, monkeypatch, ext):
+    from open_webui.retrieval import relrag_chat
+
+    data = await render(ext + 'x', 'Office preview')
+    read = AsyncMock(return_value=data)
+    monkeypatch.setattr(relrag_chat, 'request', read)
+    file = chat.add('original.' + ext, b'original', indexed='Office preview')
+    result = await chat.call(builtin.list_document_elements, source=file.id)
+    assert any(x['element'] in ('table:1', 'text:1') for x in result['elements'])
+    assert read.await_args.kwargs == {'params': {'view': 'preview'}, 'binary': True}

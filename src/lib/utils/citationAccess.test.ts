@@ -1,7 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { watchCitation } from './citationAccess';
+import { watchCitation, watchFileAccess } from './citationAccess';
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it('revalidates the current file and identity even after indexing finished', async () => {
+	vi.useFakeTimers();
+	const head = vi.fn().mockResolvedValueOnce({ status: 204 }).mockResolvedValueOnce({ status: 404 });
+	vi.stubGlobal('fetch', head);
+	const revoke = vi.fn();
+	const watch = watchFileAccess('/api', 'a/b', () => 'test', revoke);
+	expect(await watch.check()).toBe(true);
+	expect(head).toHaveBeenCalledWith('/api/files/a%2Fb/citation-access',
+		expect.objectContaining({ method: 'HEAD', cache: 'no-store', redirect: 'error' }));
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(revoke).toHaveBeenCalledOnce();
+	expect(await watch.check()).toBe(false);
+});
 
 describe('access in an open citation tab', () => {
 	it('keeps another readable membership and revokes the snapshot on the last removal', async () => {

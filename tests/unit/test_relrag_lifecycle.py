@@ -61,6 +61,7 @@ def state(monkeypatch):
     storage.relrag_domain = 'test'
     storage.dedup_secret = b'x' * 32
     storage.s3_client = Mock(put_object=Mock(side_effect=put_object), head_object=Mock(side_effect=head_object))
+    storage.s3_client.get_object.side_effect = lambda Bucket, Key: {'Body': io.BytesIO(objects[Bucket, Key]['Body'])}
     monkeypatch.setattr(LocalStorageProvider, 'delete_file', Mock())
     for router in [files, knowledge]:
         monkeypatch.setattr(router, 'Storage', storage)
@@ -253,7 +254,7 @@ async def test_promote_existing_attachment_once_then_share_same_ref(state, batch
             await knowledge.add_files_to_knowledge_batch(None, target, [form, form], USER, None)
         else:
             await knowledge.add_file_to_knowledge_by_id(None, target, form, USER, None)
-    assert state.calls == ['bucket', 'link', 'ingress', 'link']
+    assert state.calls == ['bucket', 'link', 'bucket', 'ingress', 'link']
     assert file.meta['relrag_managed'] is True
     assert state.links == {('kb', file.id), ('other', file.id)}
     state.sync.assert_awaited_once_with('other', [file.id], USER, operation='add')
@@ -301,7 +302,7 @@ async def test_full_user_and_delete_before_unlink_even_after_remote_failure(stat
     assert not state.records and not state.links
 
 
-@pytest.mark.parametrize('shared,delete', [(True, True), (False, False)])
+@pytest.mark.parametrize('shared,delete', [(True, True), (True, False)])
 async def test_unlink_preserves_shared_or_retained_file(state, shared, delete):
     file = await upload(state, knowledge_id='kb')
     if shared:
@@ -364,7 +365,8 @@ async def test_last_membership_preserves_a_separate_attachment_with_identical_by
     file = await upload(state, knowledge_id='kb')
     form = knowledge.KnowledgeFileIdForm(file_id=file.id)
     await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
-    state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=True)
+    assert private.path != file.path
+    state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
     assert set(state.records) == {private.id} and not state.links
     state.storage.s3_client.delete_object.assert_not_called()
 
@@ -400,6 +402,8 @@ async def test_second_base_failure_removes_only_new_link(state):
 async def test_pending_manifest_cannot_be_detached_before_registration(state, monkeypatch, operation):
     first = await upload(state, knowledge_id='kb')
     request = httpx.Request('PUT', 'https://example.test')
+    state.links.add(('still-linked', first.id))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[first]))
     state.sync.side_effect = httpx.HTTPStatusError(
         'private upstream details', request=request, response=httpx.Response(409, request=request)
     )
@@ -537,12 +541,12 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
 
     async def run():
         if operation == 'reset':
-            await knowledge.reset_knowledge_by_id(None, 'kb', True, USER, None)
+            await knowledge.reset_knowledge_by_id(None, 'kb', True, USER, state.db)
         elif operation == 'directory':
-            await knowledge.delete_knowledge_directory(None, 'kb', 'dir', False, USER, None)
+            await knowledge.delete_knowledge_directory(None, 'kb', 'dir', False, USER, state.db)
         else:
             form = knowledge.SyncCleanupForm(file_ids=[first.id, shared.id], dir_ids=[])
-            await knowledge.sync_knowledge_cleanup('kb', form, USER, None)
+            await knowledge.sync_knowledge_cleanup('kb', form, USER, state.db)
 
     state.remote.side_effect = RuntimeError('offline')
     with pytest.raises(HTTPException) as exc:
@@ -550,8 +554,74 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
     assert exc.value.status_code == 503 and ('kb', first.id) in state.links
     Knowledges.delete_directory.assert_not_called()
     Knowledges.reset_knowledge_by_id.assert_not_called()
+    # Locks are acquired in UUID order. A shared unlink can precede the failed
+    # last-file operation. Its replay on retry must target the same membership.
+    if shared.id < first.id:
+        state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
+    else:
+        state.sync.assert_not_awaited()
+    state.sync.reset_mock()
     state.remote.reset_mock(side_effect=True)
     await run()
-    state.remote.assert_awaited_once_with(first.id, USER, mode='soft')
+    state.remote.assert_awaited_once_with(first.id, USER, mode='trash', knowledge_id='kb', keep_blob=True)
+    assert state.db.add.call_args.args[0].file_id == first.id
     assert shared.id in state.records and first.id not in state.records
     state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
+
+
+async def test_upload_after_trash_has_independent_storage_lifetime(state, monkeypatch):
+    old = await upload(state, knowledge_id='kb')
+    await knowledge.remove_file_from_knowledge_by_id(
+        None, 'kb', knowledge.KnowledgeFileIdForm(file_id=old.id), True, USER, state.db
+    )
+    active = await upload(state)
+    key = active.path.removeprefix('s3://bucket/')
+    assert active.path != old.path
+    del state.objects['bucket', old.path.removeprefix('s3://bucket/')]
+    assert state.objects['bucket', key]['Body'] == b'hello'
+    await files.delete_file_by_id(None, active.id, USER, None)
+    state.storage.s3_client.delete_object.assert_called_once_with(Bucket='bucket', Key=key)
+
+
+async def test_block_bulk_delete_before_sql_or_s3(state, monkeypatch):
+    delete = AsyncMock(return_value=True)
+    monkeypatch.setattr(Files, 'delete_all_files', delete)
+    with pytest.raises(HTTPException) as error:
+        await files.delete_all_files(None, USER, state.db)
+    assert error.value.status_code == 409
+    delete.assert_not_awaited()
+    with pytest.raises(RuntimeError):
+        state.storage.delete_all_files()
+    state.storage.s3_client.list_objects_v2.assert_not_called()
+
+
+async def test_local_retention_flag_cannot_orphan_the_last_relrag_membership(state):
+    file = await upload(state, knowledge_id='kb')
+    await knowledge.remove_file_from_knowledge_by_id(
+        None, 'kb', knowledge.KnowledgeFileIdForm(file_id=file.id), False, USER, state.db
+    )
+    state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
+    assert state.db.add.call_args.args[0].file_id == file.id
+    assert not state.records
+
+
+async def test_stale_promotion_confirms_membership_after_manifest_conflict(state):
+    file = await upload(state)
+
+    def publish(**obj):
+        if obj['Bucket'] == 'ingress':
+            raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
+        state.put_object(**obj)
+
+    state.storage.s3_client.put_object.side_effect = publish
+    await knowledge.link_relrag_file(state.kb, file, None, USER, None)
+    state.sync.assert_awaited_once_with('kb', [file.id], USER, operation='add')
+
+
+async def test_attachment_cannot_be_republished_while_retained(state):
+    file = await upload(state)
+    file.meta['relrag_chat'] = True
+    state.db.get.return_value = SimpleNamespace(file_id=file.id)
+    with pytest.raises(HTTPException) as exc:
+        await knowledge.link_relrag_file(state.kb, file, None, USER, state.db)
+    assert exc.value.status_code == 409 and not state.links

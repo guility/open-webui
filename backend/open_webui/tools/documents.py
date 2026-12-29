@@ -167,7 +167,7 @@ async def _resolve(source, user, files, model_knowledge, chat_id, *, citation=Fa
 
     if source.startswith(('artifact:', 'canvas:', 'message:', 'note:', 'visualization:')):
         name, data = await _object(source, user, chat_id)
-        return name, data, '', None
+        return name, data, '', None, None
     match = re.fullmatch(r'(?:/(?:open-webui/)?api/v1/files/([\w-]+)/content|([\w-]+))', source)
     if not match:
         raise ValueError('Use a file ID or a saved chat object. External URLs and paths are not accepted.')
@@ -190,7 +190,19 @@ async def _resolve(source, user, files, model_knowledge, chat_id, *, citation=Fa
     data = await asyncio.to_thread(_read, file.path)
     if meta.get('file_hash') and hashlib.sha256(data).hexdigest() != meta['file_hash']:
         raise SourceChanged('Source contents changed. Reopen the file.')
-    return file.filename, data, indexed, reference
+    converted = None
+    if reference and file.filename.lower().endswith(('.doc', '.xls')):
+        from open_webui.retrieval.relrag_obo import get_relrag_file_view
+
+        if relrag_chat.is_private(file):
+            try:
+                converted = await relrag_chat.request(file, user, params={'view': 'preview'}, binary=True)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+        else:
+            converted = await get_relrag_file_view(file.id, user, 'preview')
+    return file.filename, data, indexed, reference, converted
 
 
 async def _run(job, request, identity, files, model_knowledge, chat_id):
@@ -301,7 +313,7 @@ async def create_document(
     :param blocks: Ordered objects like [{"heading":"Report"},{"text":"Intro"},{"rows":[["Item","Qty"],["A",2]]},
         {"slide":"Next title"},{"source":"FILE_ID","element":"image:1"}]. Use JSON numbers for numeric cells.
         To copy use source with optional element and version from list_document_elements.
-        Select indexed for RelRAG text. Optional zero-based start and exclusive end slice characters or rows.
+        Copy an indexed RelRAG quote with version, zero-based start and exclusive end. Select only the passage.
         To cite a paraphrase without copying the source, follow the text with a source block with cite_only=true.
         Use the generate_image /api/v1/files/ID/content URL as source for pictures.
         To attach files in an EML draft use {"source":"FILE_ID","attachment":true}.
@@ -351,11 +363,15 @@ def _source_keys(job):
 
 
 def _add_source(archive, slot, source):
-    name, raw, indexed, reference = source
+    name, raw, indexed, reference, converted = source
     text = indexed.encode()
-    if archive.fp.tell() + len(raw) + len(text) > LIMIT:
+    if archive.fp.tell() + len(raw) + len(text) + len(converted or b'') > LIMIT:
         raise ValueError('Source limit exceeded')
     info = {'name': name, 'slot': slot, 'version': hashlib.sha256(raw + b'\0' + text).hexdigest()}
+    if converted:
+        info['converted'] = slot + '.office'
+        archive.writestr(info['converted'], converted)
+        info['version'] = hashlib.sha256(bytes.fromhex(info['version']) + converted).hexdigest()
     if reference:
         info['reference'] = reference
     archive.writestr(slot, raw)

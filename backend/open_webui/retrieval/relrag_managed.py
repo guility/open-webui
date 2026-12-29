@@ -23,11 +23,17 @@ class RelRAGSearchOptions(BaseModel):
 
 def is_relrag_blob(file, bucket: str | None) -> bool:
     path = getattr(file, 'path', None)
-    return bool(bucket and isinstance(path, str) and path.startswith(f's3://{bucket}/blobs/'))
+    return bool(
+        bucket and isinstance(path, str) and path.startswith((f's3://{bucket}/blobs/', f's3://{bucket}/uploads/'))
+    )
 
 
 def is_relrag_file(file, bucket: str | None) -> bool:
-    return is_relrag_blob(file, bucket) and (getattr(file, 'meta', None) or {}).get('relrag_managed', True) is True
+    return (
+        is_relrag_blob(file, bucket)
+        and (getattr(file, 'meta', None) or {}).get('relrag_managed', file.path.startswith(f's3://{bucket}/blobs/'))
+        is True
+    )
 
 
 def is_relrag_connection(connection: dict, provider: str | None = None) -> bool:

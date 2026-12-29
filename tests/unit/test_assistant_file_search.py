@@ -165,6 +165,8 @@ async def test_local_file_still_uses_its_own_vector_collection(ctx, route):
 
 
 async def test_explicit_full_context_uses_verified_remote_content(ctx, monkeypatch):
+    passages = AsyncMock(return_value={'passages': [{'chunk_id': 'c1', 'start': 0}]})
+    monkeypatch.setattr(relrag_obo, 'get_relrag_file_view', passages)
     content = AsyncMock(return_value='indexed text')
     monkeypatch.setattr(relrag_obo, 'get_relrag_indexed_text', content)
     ref = {**REF, 'context': 'full', 'file': {'data': {'content': 'untrusted'}}}
@@ -172,6 +174,17 @@ async def test_explicit_full_context_uses_verified_remote_content(ctx, monkeypat
     assert result[0]['document'] == ['indexed text']
     assert 'file' not in result[0]['source']
     content.assert_awaited_once_with('doc', SimpleNamespace(**USER))
+    passages.assert_awaited_once_with(
+        'doc',
+        SimpleNamespace(**USER),
+        'passages',
+        window={'start': 0, 'end': len('indexed text'), 'knowledge_id': 'kb'},
+    )
+    assert result[0]['metadata'][0]['citation_key'] == 'kb:doc:c1'
+    passages.return_value = None
+    with pytest.raises(external.KnowledgeSearchUnavailable) as error:
+        await inline(ctx, ref)
+    assert error.value.status_code == 404
     ctx.local.assert_not_awaited()
     ctx.search.assert_not_awaited()
     content.return_value = None

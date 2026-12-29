@@ -63,6 +63,8 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_db, get_async_session
 from open_webui.models.files import FileModel, Files, FileUpdateForm
 from open_webui.retrieval import relrag_chat
+from open_webui.retrieval.relrag_managed import is_relrag_file
+from open_webui.config import S3_BUCKET_NAME
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import UserModel, Users
 
@@ -1731,7 +1733,7 @@ async def index_file(
     # local collection or copied into SQL by the native processing endpoints.
     if relrag_chat.hidden(file, user.id):
         raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
-    if relrag_chat.is_private(file):
+    if relrag_chat.is_private(file) or is_relrag_file(file, S3_BUCKET_NAME):
         raise HTTPException(409, 'Upload a separate copy to a native knowledge base.')
     if file and file.user_id != user.id and user.role != 'admin':
         if not await has_access_to_file(file.id, 'write', user, db=db):
@@ -3065,8 +3067,6 @@ REINDEX_RUN_ID = 'reindex'
 
 async def reindex_unlinked_file_vectors(request: Request, user, progress=None) -> None:
     """Rebuild file-{id} for indexed files not linked to any knowledge base, such as chat uploads."""
-    from open_webui.config import S3_BUCKET_NAME
-    from open_webui.retrieval.relrag_managed import is_relrag_file
 
     file_ids = await Files.get_unlinked_file_ids_with_collection()
     failed = 0
@@ -3346,7 +3346,7 @@ async def process_files_batch(
                     )
                 )
                 continue
-            if relrag_chat.is_private(db_file):
+            if relrag_chat.is_private(db_file) or is_relrag_file(db_file, S3_BUCKET_NAME):
                 file_errors.append(
                     BatchProcessFilesResult(
                         file_id=file.id, status='failed', error='Upload a separate copy to a native knowledge base.'

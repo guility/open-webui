@@ -65,24 +65,32 @@ async def passages(file, user, start, end) -> list[dict]:
 
 async def _full_document(file, user):
     text = await content(file, user)
+    chunks = await split_full_document(text, lambda start, end: _window(file, user, start, end))
+    return _cited(file, chunks)
+
+
+async def split_full_document(text, read_window):
     # RelRAG clips each window at 50k. Chunk text can overlap, span multiple windows
     # or omit unanchored material. Use the distinct offsets to split the original once.
     anchors = {}
     for start in range(0, len(text), 50_000):
-        for part in await _window(file, user, start, min(start + 50_000, len(text))):
+        parts = await read_window(start, min(start + 50_000, len(text)))
+        if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
+            raise KnowledgeSearchUnavailable(502)
+        for part in parts:
             offset = part.get('start', 0)
             if type(offset) is not int or not 0 <= offset < len(text):
                 raise KnowledgeSearchUnavailable(502)
-            anchors[offset] = part
+            anchors[offset] = dict(part)
     if not anchors:
-        return _cited(file, [{'content': text, 'chunk_id': 'full'}])
+        return [{'content': text, 'chunk_id': 'full'}]
     offsets = sorted(anchors)
     parts = [anchors[offset] for offset in offsets]
     offsets[0] = 0  # Preserve the preamble before the first anchor.
     offsets.append(len(text))
     for index, part in enumerate(parts):
         part['content'] = text[offsets[index] : offsets[index + 1]]
-    return _cited(file, parts)
+    return parts
 
 
 def _cited(file, parts):

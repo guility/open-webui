@@ -52,7 +52,7 @@ from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import Users
 from open_webui.retrieval import relrag_chat, relrag_private
-from open_webui.retrieval.relrag_managed import is_relrag_blob, is_relrag_file
+from open_webui.retrieval.relrag_managed import is_relrag_file
 from open_webui.retrieval.utils import is_full_text
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.audio import transcribe
@@ -559,6 +559,7 @@ async def upload_file_handler(
             'OpenWebUI-User-Name': user.name,
             'OpenWebUI-File-Id': id,
             'OpenWebUI-Original-Filename': name,
+            **({'OpenWebUI-Knowledge-Id': managed_target.id} if managed_target else {}),
         }
         try:
             file_size, file_path = await asyncio.to_thread(Storage.upload_file, file.file, filename, tags)
@@ -792,6 +793,8 @@ async def count_user_files(
 async def delete_all_files(
     request: Request, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
 ):
+    if RELRAG_MANAGED_STORAGE or getattr(Storage, 'relrag_managed', False) is True:
+        raise HTTPException(409, 'Bulk deletion is disabled for managed storage.')
     result = await Files.delete_all_files(db=db)
     if result:
         try:
@@ -953,6 +956,36 @@ def _native_preview_version(path: Path, source: str) -> str:
     return f'local:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}'
 
 
+async def _local_file_read(id, file, user, db, managed):
+    return (
+        file.user_id == user.id
+        or (user.role == 'admin' and (not managed or BYPASS_ADMIN_ACCESS_CONTROL))
+        or await has_access_to_file(id, 'read', user, db=db)
+    )
+
+
+async def _can_read_original(id, file, user, db, *, citation=False):
+    """Recheck both grants before serving bytes, even for cached or named downloads."""
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+    from open_webui.retrieval.relrag_obo import get_relrag_file_view
+
+    if not file or relrag_chat.hidden(file, user.id):
+        return False
+    if relrag_chat.is_private(file):
+        state = await relrag_chat.request(file, user, params={'view': 'status'})
+    else:
+        managed = bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+        if not await _local_file_read(id, file, user, db, managed):
+            return False
+        if not managed:
+            return not citation
+        try:
+            state = await get_relrag_file_view(id, user, 'status')
+        except Exception as exc:
+            raise _relrag_file_error(exc) from None
+    return isinstance(state, dict) and state.get('status') in ('ready', 'parsing', 'pending', 'retrying', 'failed')
+
+
 # RelRAG previews inherit the original file ACL. Keep this gate and the OBO
 # request together when upgrading Open WebUI, including for converted files.
 @router.get('/{id}/relrag/{view}')
@@ -974,7 +1007,7 @@ async def get_relrag_view(
         if not (
             RELRAG_MANAGED_STORAGE
             and is_relrag_file(file, S3_BUCKET_NAME)
-            and (file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db))
+            and await _local_file_read(id, file, user, db, managed=True)
         ):
             raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
         try:
@@ -1013,16 +1046,11 @@ async def citation_access(
     db: AsyncSession = Depends(get_async_session),
 ):
     """Re-authorize the open viewer without downloading, decoding or re-rendering its original."""
-    from open_webui.config import RELRAG_S3_COLLECTION_ID
-
     file = await Files.get_file_by_id(id, db=db)
-    allowed = False
-    if file and relrag_chat.is_private(file):
-        allowed = file.user_id == user.id
-    elif file and (RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME):
-        allowed = (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) or await has_access_to_file(
-            id, 'read', user, db=db
-        )
+    try:
+        allowed = await _can_read_original(id, file, user, db, citation=True)
+    except HTTPException:
+        allowed = False
     return Response(status_code=204 if allowed else 404, headers={'Cache-Control': 'private, no-store'})
 
 
@@ -1248,14 +1276,14 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         try:
             if not file.path:
                 raise HTTPException(status_code=404, detail='Original file is unavailable.')
             # Keep this after the ACL on Open WebUI upgrades. RelRAG blob keys are
             # content-addressed, so a hit needs neither an S3 download nor a local copy.
             headers = {}
-            if preview and not attachment and RELRAG_MANAGED_STORAGE and is_relrag_blob(file, S3_BUCKET_NAME):
+            if preview and not attachment and RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
                 headers = _preview_headers(user.id, id, file.path)
                 if _preview_matches(if_none_match, headers):
                     return Response(status_code=304, headers=headers)
@@ -1333,7 +1361,7 @@ async def get_html_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         try:
             file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
@@ -1375,7 +1403,7 @@ async def get_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         file_path = file.path
 
         # Handle Unicode filenames

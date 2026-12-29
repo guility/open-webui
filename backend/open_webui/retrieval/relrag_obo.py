@@ -6,10 +6,18 @@ import hmac
 import json
 import secrets
 import time
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import quote
 
 import httpx
+
+
+class RemovalTarget(NamedTuple):
+    collection_id: str
+    knowledge_id: str
+    file_id: str
+    keep_blob: bool
+    action: str
 
 
 class MissingRelRAGIdentity(RuntimeError):
@@ -36,7 +44,7 @@ def issue_openwebui_obo_assertion(
     reindex_target: tuple[str, str, str] | None = None,
     chunking_target: tuple[str, str] | None = None,
     read_target: tuple[str, str | None, str | None] | None = None,
-    removal_target: tuple[str, str, str, bool, str] | None = None,
+    removal_target: RemovalTarget | None = None,
 ) -> str:
     from open_webui.config import RELRAG_OBO_HMAC_SECRET
 
@@ -60,14 +68,13 @@ def issue_openwebui_obo_assertion(
     if removal_target:
         if read_target or reindex_target or chunking_target:
             raise ValueError('Select only one maintenance scope')
-        collection_id, knowledge_id, file_id, keep_blob, action = removal_target
         payload.update(
             scope='knowledge:remove',
-            collection_id=collection_id,
-            knowledge_id=knowledge_id,
-            file_id=file_id,
-            keep_blob=keep_blob,
-            action=action,
+            collection_id=removal_target.collection_id,
+            knowledge_id=removal_target.knowledge_id,
+            file_id=removal_target.file_id,
+            keep_blob=removal_target.keep_blob,
+            action=removal_target.action,
         )
     if read_target:
         if chunking_target or reindex_target:
@@ -305,7 +312,14 @@ async def delete_relrag_file_reference(
         if not knowledge_id:
             raise ValueError('A knowledge base is required for scoped removal')
         token = issue_openwebui_obo_assertion(
-            principal_id, removal_target=(RELRAG_S3_COLLECTION_ID, knowledge_id, external_ref_id, keep_blob, mode)
+            principal_id,
+            removal_target=RemovalTarget(
+                collection_id=RELRAG_S3_COLLECTION_ID,
+                knowledge_id=knowledge_id,
+                file_id=external_ref_id,
+                keep_blob=keep_blob,
+                action=mode,
+            ),
         )
     else:
         token = issue_openwebui_obo_assertion(principal_id)

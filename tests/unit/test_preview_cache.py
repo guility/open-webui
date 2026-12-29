@@ -26,19 +26,32 @@ def preview(monkeypatch, tmp_path):
     storage = Mock(return_value=str(path))
     access = AsyncMock(return_value=True)
     rendition = AsyncMock(return_value=b'converted')
+    status = AsyncMock(return_value={'status': 'ready'})
+
+    async def remote(file_id, actor, view):
+        return await (status if view == 'status' else rendition)(file_id, actor, view)
+
     monkeypatch.setattr(files.Files, 'get_file_by_id', AsyncMock(return_value=doc))
     monkeypatch.setattr(files, 'RELRAG_MANAGED_STORAGE', True)
     monkeypatch.setattr(files, 'S3_BUCKET_NAME', 'bucket')
     monkeypatch.setattr(files, 'has_access_to_file', access)
     monkeypatch.setattr(files.Storage, 'get_file', storage)
-    monkeypatch.setattr(relrag_obo, 'get_relrag_file_view', rendition)
+    monkeypatch.setattr(relrag_obo, 'get_relrag_file_view', remote)
     app = FastAPI()
     app.include_router(files.router)
     app.dependency_overrides[files.get_verified_user] = lambda: user
     app.dependency_overrides[files.get_async_session] = lambda: None
     with TestClient(app) as client:
         yield SimpleNamespace(
-            get=client.get, doc=doc, path=path, storage=storage, access=access, rendition=rendition, user=user
+            get=client.get,
+            head=client.head,
+            status=status,
+            doc=doc,
+            path=path,
+            storage=storage,
+            access=access,
+            rendition=rendition,
+            user=user,
         )
 
 
@@ -71,6 +84,29 @@ def test_reopen_validates_access_and_version_before_reusing_bytes(preview, url):
     changed = preview.get(url, headers=headers)
     assert (changed.status_code, changed.content) == (200, b'next')
     assert changed.headers['etag'] != first.headers['etag']
+
+
+@pytest.mark.parametrize(
+    'url', ['/d/content?preview=true', '/d/content?attachment=true', '/d/content/file.doc', '/d/content/html']
+)
+def test_revoked_remote_grant_blocks_bytes_and_cached_original(preview, monkeypatch, url):
+    monkeypatch.setattr(files.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(role='admin')))
+    etag = preview.get('/d/content?preview=true').headers['etag']
+    preview.storage.reset_mock()
+    preview.status.return_value = None
+    assert preview.get(url, headers={'If-None-Match': etag}).status_code == 404
+    assert preview.head('/d/citation-access').status_code == 404
+    preview.storage.assert_not_called()
+
+
+def test_managed_admin_does_not_bypass_disabled_acl(preview, monkeypatch):
+    monkeypatch.setattr(files, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    preview.user.role = 'admin'
+    preview.access.return_value = False
+    assert preview.get('/d/content').status_code == 404
+    assert preview.head('/d/citation-access').status_code == 404
+    preview.status.assert_not_awaited()
+    preview.storage.assert_not_called()
 
 
 def test_partial_s3_copy_cannot_be_cached(preview):

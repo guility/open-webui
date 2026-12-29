@@ -45,6 +45,6 @@
 			{/await}
 		{/key}
 	{:else if attachment}
-		<FileViewer file={attachment} writeAccess={false} />
+		{#key attachment.id}<FileViewer file={attachment} writeAccess={false} />{/key}
 	{/if}
 </div>

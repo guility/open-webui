@@ -96,22 +96,27 @@ async def soft_delete_relrag_file(file: FileModel, user) -> None:
         raise HTTPException(status_code=503, detail='Unable to delete the RelRAG reference. Retry later.') from exc
 
 
-async def _remove_managed_membership(knowledge_id, file, user, db, delete_file: bool) -> bool:
-    """Only the single-file action delegates removal of the final membership."""
+async def _remove_managed_membership(knowledge_id, file, user, db) -> bool:
+    """The database retention policy governs every last managed membership."""
     from open_webui.retrieval.relrag_trash import RetainedFile
     from open_webui.retrieval.relrag_obo import MissingRelRAGIdentity, delete_relrag_file_reference
 
     parents, duplicate = await Knowledges.lock_file_for_removal(file, db=db)
     if knowledge_id not in parents:
         raise HTTPException(409, 'The file is no longer in this knowledge base.')
-    if not delete_file or parents != {knowledge_id}:
+    if parents != {knowledge_id}:
         await relrag_memberships.change(knowledge_id, user, 'remove', [file.id])
         return False
 
     chat = (file.meta or {}).get('relrag_chat') is True
+    personal = file.path.startswith(f's3://{S3_BUCKET_NAME}/uploads/')
+    snapshot = file.model_dump(mode='json')
+    if personal and not chat:
+        # Only the RelRAG copy follows the archive. The personal upload is retired with its SQL row.
+        snapshot['path'] = Storage.managed_path(file.meta['file_hash'])
     try:
         until = await delete_relrag_file_reference(
-            file.id, user, mode='trash', knowledge_id=knowledge_id, keep_blob=duplicate or chat
+            file.id, user, mode='trash', knowledge_id=knowledge_id, keep_blob=(duplicate or chat) and not personal
         )
     except MissingRelRAGIdentity as exc:
         raise HTTPException(403, 'RelRAG requires a linked user identity.') from exc
@@ -124,11 +129,7 @@ async def _remove_managed_membership(knowledge_id, file, user, db, delete_file: 
         raise HTTPException(503, 'RelRAG did not confirm file removal.') from exc
     if not until:
         raise HTTPException(503, 'RelRAG did not return a retention deadline.')
-    db.add(
-        RetainedFile(
-            file_id=file.id, knowledge_id=knowledge_id, expires_at=until, snapshot=file.model_dump(mode='json')
-        )
-    )
+    db.add(RetainedFile(file_id=file.id, knowledge_id=knowledge_id, expires_at=until, snapshot=snapshot))
     if chat:
         # The independent attachment stays owner-only. Commit the demotion with the unlink.
         from open_webui.models.files import File
@@ -139,7 +140,7 @@ async def _remove_managed_membership(knowledge_id, file, user, db, delete_file: 
     return True
 
 
-async def _prepare_file_deletion(knowledge_id, file, user, db, retired=None) -> bool:
+async def _prepare_file_deletion(knowledge_id, file, user, db) -> bool:
     """Only remove an owned, last reference. Leave the link intact on OBO failure."""
     if file.user_id != user.id and user.role != 'admin':
         return False
@@ -148,8 +149,6 @@ async def _prepare_file_deletion(knowledge_id, file, user, db, retired=None) -> 
         return False
     if RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
         await soft_delete_relrag_file(file, user)
-        if retired is not None:
-            retired.add(file.id)
     # Keep on upgrade. Dropping a KB link must not destroy an independent chat attachment.
     if (getattr(file, 'meta', None) or {}).get('relrag_chat') is True:
         if not await Files.update_file_metadata_by_id(file.id, {'relrag_managed': False}, db=db):
@@ -159,16 +158,17 @@ async def _prepare_file_deletion(knowledge_id, file, user, db, retired=None) -> 
 
 
 async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bool) -> set[str]:
-    """Keep on upgrade. Retained/shared files only lose the link to this knowledge base."""
-    retired = set()
+    """The native retention flag applies to native uploads only."""
+    managed = is_relrag_managed_knowledge(knowledge)
     to_delete = set()
-    if delete_files:
-        for file in files:
-            if await _prepare_file_deletion(knowledge.id, file, user, db, retired):
+    for file in sorted(files, key=lambda item: item.id):
+        if managed and is_relrag_file(file, S3_BUCKET_NAME):
+            if await _remove_managed_membership(knowledge.id, file, user, db):
                 to_delete.add(file.id)
-    if is_relrag_managed_knowledge(knowledge):
-        remaining = [file.id for file in files if file.id not in retired]
-        await relrag_memberships.change(knowledge.id, user, 'remove', remaining)
+        elif managed:
+            await relrag_memberships.change(knowledge.id, user, 'remove', [file.id])
+        elif delete_files and await _prepare_file_deletion(knowledge.id, file, user, db):
+            to_delete.add(file.id)
     return to_delete
 
 
@@ -2246,6 +2246,11 @@ async def link_relrag_file(knowledge, file: FileModel, directory_id, user, db) -
     """After checking KB, directory and file ACLs, register the original exactly once per file ID."""
     if not is_relrag_blob(file, S3_BUCKET_NAME):
         raise HTTPException(status_code=409, detail='The knowledge base requires a RelRAG S3 file.')
+    if (file.meta or {}).get('relrag_chat') and db is not None:
+        from open_webui.retrieval.relrag_trash import RetainedFile
+
+        if await db.get(RetainedFile, file.id):
+            raise HTTPException(409, 'Restore the original membership before publishing this attachment.')
     linked = await Knowledges.has_file(knowledge_id=knowledge.id, file_id=file.id, db=db)
     if not linked:
         link = await Knowledges.add_file_to_knowledge_by_id(
@@ -2259,7 +2264,9 @@ async def link_relrag_file(knowledge, file: FileModel, directory_id, user, db) -
                 await relrag_memberships.change(knowledge.id, user, 'add', [file.id])
             return
         # The first manifest already contains the initial membership.
-        await asyncio.to_thread(Storage.publish_relrag_manifest, file, knowledge.id)
+        created = await asyncio.to_thread(Storage.publish_relrag_manifest, file, knowledge.id)
+        if created is False:
+            await relrag_memberships.change(knowledge.id, user, 'add', [file.id])
     except Exception as exc:
         # Permit a clean retry without removing an existing link or a shared blob.
         if not linked:
@@ -2614,10 +2621,7 @@ async def remove_file_from_knowledge_by_id(
         )
 
     managed = is_relrag_managed_knowledge(knowledge) and is_relrag_file(file, S3_BUCKET_NAME)
-    if managed:
-        delete_resource = await _remove_managed_membership(id, file, user, db, delete_file)
-    else:
-        delete_resource = file.id in await _prepare_file_removals(knowledge, [file], user, db, delete_files=delete_file)
+    delete_resource = file.id in await _prepare_file_removals(knowledge, [file], user, db, delete_files=delete_file)
     if not await Knowledges.remove_file_from_knowledge_by_id(
         knowledge_id=id, file_id=form_data.file_id, db=db, commit=not (managed and delete_resource)
     ):
@@ -2786,10 +2790,8 @@ async def reset_knowledge_by_id(
 
     managed = is_relrag_managed_knowledge(knowledge)
     files = []
-    if not ENABLE_KNOWLEDGE_FILE_RETENTION:
+    if managed or not ENABLE_KNOWLEDGE_FILE_RETENTION:
         files = await Knowledges.get_files_by_id(id, db=db, strict=managed)
-    elif managed:
-        await relrag_memberships.detach_all(id, user, db)
 
     if not is_external_knowledge(knowledge):
         try:
@@ -3014,11 +3016,15 @@ async def sync_knowledge_cleanup(
         directory = await Knowledges.get_directory_by_id(dir_id, db=db)
         if not directory or directory.knowledge_id != id:
             continue
+        contents = []
         if is_relrag_managed_knowledge(knowledge):
             contents = await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
-            await relrag_memberships.change(id, user, 'remove', [file.id for file in contents])
+        retired = await _prepare_file_removals(knowledge, contents, user, db, delete_files=False)
         if not await Knowledges.delete_directory(dir_id, move_files_to_parent=False, db=db):
             raise HTTPException(500, 'Failed to delete directory.')
+        for file in contents:
+            if file.id in retired and not await _delete_local_file_resource(file, db):
+                raise HTTPException(500, 'Failed to remove the file record.')
 
     return {'status': True}
 

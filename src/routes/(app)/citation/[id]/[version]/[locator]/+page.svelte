@@ -3,7 +3,7 @@
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import { onMount } from 'svelte';
 	import { showSidebar, socket } from '$lib/stores';
-	import { watchCitation } from '$lib/utils/citationAccess';
+	import { watchFileAccess } from '$lib/utils/citationAccess';
 	import { getAccessToken } from '$lib/stores/session';
 	import { getSourcePage } from '$lib/utils/sourceLocation';
 	import FileViewer from '$lib/components/workspace/Knowledge/KnowledgeBase/FileViewer.svelte';
@@ -33,7 +33,7 @@
 		};
 	};
 	let request: ReturnType<typeof open> | null = null;
-	let watch: ReturnType<typeof watchCitation> | undefined;
+	let watch: ReturnType<typeof watchFileAccess> | undefined;
 	let pending: AbortController | undefined;
 	let mounted = false;
 	let concealed = false;
@@ -47,15 +47,7 @@
 		retire();
 		pending = new AbortController();
 		request = open(params, pending.signal);
-		const url = `${WEBUI_API_BASE_URL}/files/${encodeURIComponent(params.id)}/citation-access`;
-		watch = watchCitation(async (signal) => {
-			const token = getAccessToken();
-			const response = await fetch(url, {
-				method: 'HEAD', cache: 'no-store', redirect: 'error', signal,
-				headers: token ? { Authorization: `Bearer ${token}` } : {}
-			});
-			return response.status === 204;
-		}, retire);
+		watch = watchFileAccess(WEBUI_API_BASE_URL, params.id, getAccessToken, retire);
 	};
 	$: if (mounted) start($page.params);
 

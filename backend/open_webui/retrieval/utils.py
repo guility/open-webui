@@ -1456,6 +1456,34 @@ def is_full_text(content: str, config: dict) -> bool:
     return 0 < len(content) <= threshold
 
 
+async def _full_knowledge_file(file, knowledge_id, user):
+    from open_webui.retrieval.relrag_citations import passage_metadata
+
+    async def window(start, end):
+        payload = await relrag_obo.get_relrag_file_view(
+            file.id, user, 'passages', window={'start': start, 'end': end, 'knowledge_id': knowledge_id}
+        )
+        if payload is None:
+            raise external.KnowledgeSearchUnavailable(404)
+        return payload.get('passages')
+
+    try:
+        content = await relrag_obo.get_relrag_indexed_text(file.id, user)
+        if content is None:
+            raise external.KnowledgeSearchUnavailable(404)
+        parts = await relrag_chat.split_full_document(content, window)
+        return {
+            'documents': [[part['content'] for part in parts]],
+            'metadatas': [
+                [{'external': True, **passage_metadata(knowledge_id, file.id, file.filename, part)} for part in parts]
+            ],
+        }
+    except external.KnowledgeSearchUnavailable:
+        raise
+    except Exception as exc:
+        raise external._search_error(exc) from None
+
+
 async def get_sources_from_items(
     request,
     items,
@@ -1675,26 +1703,7 @@ async def get_sources_from_items(
                 item = {'type': 'file', 'id': file_id, 'name': file_object.filename, 'knowledge_id': knowledge.id}
                 if full:
                     item['context'] = 'full'
-                    try:
-                        content = await relrag_obo.get_relrag_indexed_text(file_id, user)
-                    except Exception as exc:
-                        raise external._search_error(exc) from None
-                    if content is None:
-                        raise external.KnowledgeSearchUnavailable(404)
-                    query_result = {
-                        'documents': [[content]],
-                        'metadatas': [
-                            [
-                                {
-                                    'file_id': file_id,
-                                    'name': file_object.filename,
-                                    'source': file_object.filename,
-                                    'knowledge_id': knowledge.id,
-                                    'external': True,
-                                }
-                            ]
-                        ],
-                    }
+                    query_result = await _full_knowledge_file(file_object, knowledge.id, user)
                 else:
                     query_result = await retrieve_external_knowledge(
                         request,

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onDestroy, onMount } from 'svelte';
+	import { watchFileAccess } from '$lib/utils/citationAccess';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import { toast } from 'svelte-sonner';
 	import { settings } from '$lib/stores';
@@ -264,6 +265,9 @@
 				if (signal.aborted || key !== request) return;
 				blocks = rendition.blocks.map((text: string) => [text]);
 				data = {};
+			} else if (proxyLoaded && /^tiff?$/.test(ext) && (await blob.slice(0, 5).text()) === '%PDF-') {
+				previewName = name + '.pdf';
+				data = { filePdfData: await blob.arrayBuffer() };
 			} else if (proxyLoaded && ext === 'doc') {
 				previewName = name + 'x';
 				data = { fileDocxData: await blob.arrayBuffer() };
@@ -343,6 +347,28 @@
 			if (!signal.aborted && key === request) loading = false;
 		}
 	};
+	let access: ReturnType<typeof watchFileAccess> | undefined;
+	let revoked = false;
+	const release = () => {
+		mounted = false;
+		access?.stop();
+		clearTimeout(statusTimer);
+		statusController.abort();
+		++request;
+		++spreadsheetTargetRequest;
+		controller?.abort();
+		indexedController?.abort();
+		if (objectUrl) URL.revokeObjectURL(objectUrl);
+	};
+	const revoke = () => {
+		revoked = true;
+		release();
+		previewData = {};
+		blocks = null;
+		workbook = null;
+		state = newViewerState();
+		onClose();
+	};
 	const download = async () => {
 		try {
 			if (snapshot && verifySnapshot && !(await verifySnapshot())) return;
@@ -351,6 +377,7 @@
 				file.id!,
 				noOriginal ? { filename: name } : { attachment: true }
 			);
+			if (!mounted || revoked || (access && !(await access.check()))) return;
 			const url = URL.createObjectURL(blob);
 			const link = document.createElement('a');
 			link.href = url;
@@ -380,18 +407,24 @@
 	onMount(() => {
 		if (snapshot && targetLocation?.type === 'indexed') state.mode = 'indexed';
 		mounted = true;
-		if (managed && !snapshot) void refreshStatus();
+		if (managed && !snapshot && file.id) {
+			access = watchFileAccess(WEBUI_API_BASE_URL, file.id, getAccessToken, revoke);
+			void refreshStatus();
+			const recheck = () => { if (!document.hidden) void access?.check(); };
+			document.addEventListener('visibilitychange', recheck);
+			window.addEventListener('pageshow', recheck);
+			return () => {
+				document.removeEventListener('visibilitychange', recheck);
+				window.removeEventListener('pageshow', recheck);
+			};
+		}
 	});
-	onDestroy(() => {
-		clearTimeout(statusTimer);
-		statusController.abort();
-		++request;
-		controller?.abort();
-		indexedController?.abort();
-		if (objectUrl) URL.revokeObjectURL(objectUrl);
-	});
+	onDestroy(release);
 </script>
 
+{#if revoked}
+	<p role="status">Доступ к документу отозван.</p>
+{:else}
 <div class="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-base-0 dark:bg-base-900">
 	<div class="flex min-h-8 shrink-0 flex-wrap items-center gap-1 px-2.5 py-1 text-xs">
 		{#if mobile}<button
@@ -502,7 +535,8 @@
 		{:else}<FilePreview
 				selectedFile={previewName}
 				fileLoading={loading || !originalLoaded}
-				{targetPage}
+				targetPage={targetLocation?.type === 'image_region' && previewData.filePdfData
+					? Number(targetLocation.frame) : targetPage}
 				{targetLocation}
 				{...previewData}
 				readOnly
@@ -543,3 +577,4 @@
 			</p>{/if}
 	{/if}
 </div>
+{/if}
