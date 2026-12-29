@@ -33,6 +33,7 @@ from open_webui.config import (
     STORAGE_PROVIDER,
     UPLOAD_DIR,
     RELRAG_MANAGED_STORAGE,
+    RELRAG_S3_COLLECTION_ID,
     RELRAG_S3_INGRESS_BUCKET,
     RELRAG_S3_DEDUP_SECRET,
     RELRAG_S3_DOMAIN,
@@ -361,7 +362,9 @@ class S3StorageProvider(StorageProvider):
         if self.relrag_managed and not file_path.startswith(f's3://{self.bucket_name}/'):
             LocalStorageProvider.delete_file(self._checked_upload_path(file_path))
             return
-        if self.relrag_managed and file_path.startswith(f's3://{self.bucket_name}/blobs/'):
+        if (self.relrag_managed and file_path.startswith(f's3://{self.bucket_name}/blobs/')) or (
+            RELRAG_S3_COLLECTION_ID and re.fullmatch(r'blobs/[0-9a-f]{64}', self._extract_s3_key(file_path))
+        ):
             # The canonical blob may have multiple logical references. RelRAG's
             # logical-file delete API owns reference counting and physical GC.
             LocalStorageProvider.delete_file(file_path)
@@ -377,7 +380,7 @@ class S3StorageProvider(StorageProvider):
 
     def delete_all_files(self) -> None:
         """Handles deletion of all files from S3 storage."""
-        if self.relrag_managed:
+        if self.relrag_managed or RELRAG_S3_COLLECTION_ID:
             raise RuntimeError('Bulk deletion is unsafe for a shared RelRAG bucket')
         try:
             response = self.s3_client.list_objects_v2(Bucket=self.bucket_name)

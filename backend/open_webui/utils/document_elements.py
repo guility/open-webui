@@ -180,23 +180,44 @@ def _text(raw, ext):
         yield 'text', text
 
 
+# Keep Markdown and HTML image references in source order. Match the reference
+# syntax accepted by RelRAG, but keep examples and unavailable sources as text.
+_MARKDOWN_TOKEN = re.compile(
+    r'(?m)^ {0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})[^\n]*\n'
+    r'(?s:.*?)(?:^ {0,3}(?P=fence)(?P=marker)*[ \t]*\r?$|\Z)'
+    r'|(?<!\x60)(?P<ticks>\x60+)(?!\x60)[^\r\n]*?(?<!\x60)(?P=ticks)(?!\x60)'
+    r'|^ {0,3}\[(?P<label>[^\]\r\n]+)\]:[ \t]*<?(?P<url>[^\s>]+)>?(?:[ \t]+["\x27(][^\r\n]*)?[ \t]*\r?$'
+    r'|!\[(?P<alt>[^\]\r\n]*)\](?:\[(?P<ref>[^\]\r\n]*)\]|\([ \t]*(?:<(?P<path>[^>\r\n]+)>|(?P<src>[^\s)]+))'
+    r'(?:[ \t]+["\x27][^"\x27\r\n]*["\x27])?[ \t]*\))?'
+    r'|(?P<html><img\b[^<>]*>)',
+    re.I,
+)
+
+
 def _markdown(text, asset=None):
-    references = {m[1].strip().casefold(): m[2] for m in re.finditer(r'(?m)^\s*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?', text)}
+    references = {m['label'].casefold(): m['url'] for m in _MARKDOWN_TOKEN.finditer(text) if m['label']}
     last = 0
-    for match in re.finditer(r'!\[([^\]]*)\](?:\(([^)]+)\)|\[([^\]]*)\])|<img\b[^>]*>', text, re.IGNORECASE):
+    for match in _MARKDOWN_TOKEN.finditer(text):
+        if match['html']:
+            parts = _markup(match[0], asset)
+        elif match['alt'] is not None:
+            src_url = match['path'] or match['src'] or references.get((match['ref'] or match['alt']).casefold())
+            if not src_url:
+                continue
+            if src_url.lower().startswith('data:'):
+                parts = _inline(src_url)
+            elif asset:
+                parts = asset(src_url)
+            else:
+                continue
+        else:
+            continue
+        item = next(parts, None)
+        if item is None:
+            continue
         if match.start() > last:
             yield 'text', text[last : match.start()]
-        if match[0].startswith('<'):
-            yield from _markup(match[0], asset)
-            last = match.end()
-            continue
-        src_url = match[2] or references.get((match[3] or match[1]).strip().casefold())
-        if not src_url or (asset is None and not src_url.strip().strip('<>').startswith('data:')):
-            yield 'text', match[0]
-            last = match.end()
-            continue
-        src_url = src_url.strip().strip('<>')
-        yield from (_inline(src_url) if src_url.startswith('data:') else asset(src_url))
+        yield item
         last = match.end()
     if text[last:]:
         yield 'text', text[last:]

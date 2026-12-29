@@ -743,3 +743,85 @@ async def test_managed_read_and_rename_after_switching_off_writes(state, monkeyp
     Files.update_file_name_by_id.assert_not_awaited()
     renamed = await files.rename_file_by_id(None, item.id, rename, USER, state.db)
     assert 'content' not in renamed.data
+
+
+@pytest.fixture
+def read_only(state, monkeypatch):
+    from open_webui import config
+    from open_webui.storage import provider
+
+    def disable():
+        for module in (config, files, knowledge, provider):
+            monkeypatch.setattr(module, 'RELRAG_MANAGED_STORAGE', False)
+            monkeypatch.setattr(module, 'RELRAG_S3_COLLECTION_ID', 'index', raising=False)
+        state.storage.relrag_managed = False
+
+    return disable
+
+
+async def test_read_only_cannot_retire_shared_blob(state, read_only):
+    first = await upload(state, knowledge_id='kb')
+    second = await upload(state, knowledge_id='kb')
+    assert first.id != second.id and first.path == second.path
+    links = state.links.copy()
+    read_only()
+    with pytest.raises(HTTPException) as error:
+        await files.delete_file_by_id(None, first.id, USER, state.db)
+    assert error.value.status_code == 409
+    assert set(state.records) == {first.id, second.id} and state.links == links
+    state.remote.assert_not_awaited()
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+async def test_read_only_provider_protects_only_the_canonical_key(state, read_only):
+    item = await upload(state, knowledge_id='kb')
+    read_only()
+    state.storage.delete_file(item.path)
+    state.storage.s3_client.delete_object.assert_not_called()
+    state.storage.delete_file('s3://bucket/blobs/ordinary.txt')
+    state.storage.s3_client.delete_object.assert_called_once_with(Bucket='bucket', Key='blobs/ordinary.txt')
+
+
+async def test_read_only_block_bulk_sql_and_bucket(state, monkeypatch, read_only):
+    read_only()
+    monkeypatch.setattr(Files, 'delete_all_files', AsyncMock(return_value=True))
+    with pytest.raises(HTTPException) as error:
+        await files.delete_all_files(None, USER, state.db)
+    assert error.value.status_code == 409
+    Files.delete_all_files.assert_not_awaited()
+    with pytest.raises(RuntimeError):
+        state.storage.delete_all_files()
+    state.storage.s3_client.list_objects_v2.assert_not_called()
+
+
+async def test_read_only_does_not_drop_linked_catalog(state, monkeypatch, read_only):
+    from open_webui.routers import retrieval
+
+    read_only()
+    monkeypatch.setattr(Knowledges, 'delete_knowledge_by_id', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'delete_all_knowledge', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'get_knowledge_bases', AsyncMock(return_value=[state.kb]))
+    monkeypatch.setattr(knowledge.Models, 'get_all_models', AsyncMock(return_value=[]))
+    monkeypatch.setattr(retrieval, 'publish_event', AsyncMock())
+    monkeypatch.setattr(retrieval, 'ASYNC_VECTOR_DB_CLIENT', AsyncMock())
+    admin = SimpleNamespace(id=USER.id, role='admin')
+    with pytest.raises(HTTPException) as err:
+        await knowledge.delete_knowledge_by_id(None, 'kb', admin, state.db)
+    assert err.value.status_code == 409
+    with pytest.raises(HTTPException) as err:
+        await retrieval.reset_vector_db(None, admin, state.db)
+    assert err.value.status_code == 409
+    Knowledges.delete_knowledge_by_id.assert_not_awaited()
+    Knowledges.delete_all_knowledge.assert_not_awaited()
+    retrieval.ASYNC_VECTOR_DB_CLIENT.reset.assert_not_awaited()
+    state.sync.assert_not_awaited()
+
+
+async def test_read_only_blocks_deletion_of_a_shared_file_from_native_knowledge(state, read_only):
+    item = await upload(state, knowledge_id='kb')
+    read_only()
+    with pytest.raises(HTTPException) as error:
+        await knowledge._prepare_file_deletion('kb', item, USER, state.db)
+    assert error.value.status_code == 409
+    assert item.id in state.records and ('kb', item.id) in state.links
+    state.remote.assert_not_awaited()

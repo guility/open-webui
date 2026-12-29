@@ -3240,16 +3240,22 @@ async def reset_vector_db(
     db: AsyncSession = Depends(get_async_session),
 ) -> bool:
     # Keep on upgrade. Global reset also removes the Open WebUI KB rows.
-    from open_webui.config import RELRAG_MANAGED_STORAGE
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
 
-    if RELRAG_MANAGED_STORAGE:
+    if RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID:
+        from open_webui.retrieval.relrag_managed import is_relrag_collection
         from open_webui.routers.knowledge import (
             _prepare_file_removals,
             _verify_knowledge_write_access,
             is_relrag_managed_knowledge,
         )
 
-        managed = [kb for kb in await Knowledges.get_knowledge_bases(db=db) if is_relrag_managed_knowledge(kb)]
+        managed = []
+        for kb in await Knowledges.get_knowledge_bases(db=db):
+            if is_relrag_managed_knowledge(kb):
+                managed.append(kb)
+            elif is_relrag_collection(kb.meta, RELRAG_S3_COLLECTION_ID):
+                raise HTTPException(409, 'RelRAG storage is read-only.')
         # Verify every grant before the first remote write.
         for kb in managed:
             await _verify_knowledge_write_access(kb.id, user, db)

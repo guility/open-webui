@@ -147,7 +147,9 @@ async def _prepare_file_deletion(knowledge_id, file, user, db) -> bool:
     linked = await Knowledges.get_knowledges_by_file_id(file.id, db=db)
     if not linked or any(k.id != knowledge_id for k in linked):
         return False
-    if RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
+    if (RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME):
+        if not RELRAG_MANAGED_STORAGE:
+            raise HTTPException(409, 'RelRAG storage is read-only.')
         await soft_delete_relrag_file(file, user)
     # Keep on upgrade. Dropping a KB link must not destroy an independent chat attachment.
     if (getattr(file, 'meta', None) or {}).get('relrag_chat') is True:
@@ -2711,6 +2713,8 @@ async def delete_knowledge_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
+    if is_relrag_collection(knowledge.meta, RELRAG_S3_COLLECTION_ID) and not is_relrag_managed_knowledge(knowledge):
+        raise HTTPException(409, 'RelRAG storage is read-only.')
     log.info('Deleting knowledge base: %s (name: %s)', id, knowledge.name)
     if is_relrag_managed_knowledge(knowledge):
         managed_files = await Knowledges.get_files_by_id(id, db=db, strict=True)

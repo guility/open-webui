@@ -302,9 +302,7 @@ async def delete_relrag_file_reference(
     if mode not in ('soft', 'trash', 'restore'):
         raise ValueError('Invalid managed file operation')
     if not RELRAG_MANAGED_STORAGE:
-        if mode != 'soft':
-            raise RuntimeError('RelRAG storage is disabled')
-        return None
+        raise RuntimeError('RelRAG storage is disabled')
     if not RELRAG_S3_COLLECTION_ID:
         raise RuntimeError('RELRAG_S3_COLLECTION_ID is not configured')
     principal_id = get_openwebui_relrag_principal(user)

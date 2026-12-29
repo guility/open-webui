@@ -624,15 +624,40 @@ async def test_indexed_quote_needs_explicit_version_and_range(chat, element):
         )
 
 
-def test_zipped_markdown_mixed_image_syntax_preserves_order():
+@pytest.mark.parametrize(
+    'markup',
+    [
+        '![A](a.png) <img alt="X" src="b.png"> ![C][third]\n[third]: c.png',
+        '![A](a.png "caption") ![B](b.png) ![C]\n[C]: c.png',
+        "![A](<a.png> 'caption') ![B][] ![C]\r\n[B]: b.png 'title'\r\n[c]: <c.png>",
+    ],
+)
+def test_zipped_markdown_mixed_image_syntax_preserves_order(markup):
     from open_webui.utils.document_elements import _elements
 
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w') as z:
         for name in ['a', 'b', 'c']:
             z.writestr(name + '.png', name.encode())
-        z.writestr('p.md', '![A](a.png) <img alt="X" src="b.png"> ![C][third]\n[third]: c.png')
+        z.writestr('p.md', markup)
     assert [data for kind, data in _elements('book.zip', stream.getvalue()) if kind == 'image'] == [b'a', b'b', b'c']
+
+
+@pytest.mark.parametrize('archive', [True, False])
+def test_markdown_code_and_unresolved_tags_remain_text(archive):
+    from open_webui.utils.document_elements import _elements
+
+    source = '\x60<img src="x.png">\x60\n\x60\x60\x60html\n<img src="x.png">\n\x60\x60\x60\n~~~\n![x](x.png)\n~~~\n<img src="missing.png">'
+    if archive:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as z:
+            z.writestr('p.md', source)
+            z.writestr('x.png', b'sample')
+        parts = list(_elements('book.zip', stream.getvalue()))
+    else:
+        parts = list(_elements('p.md', source.encode()))
+    assert all(kind == 'text' for kind, _ in parts)
+    assert ''.join(value for _, value in parts) == source
 
 
 def test_zipped_markdown_reference_resolves_the_image():

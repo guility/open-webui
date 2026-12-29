@@ -172,3 +172,10 @@ async def test_managed_creation_uses_unique_native_provider_without_replacing_li
     )
     meta = await knowledge._get_relrag_managed_knowledge_metadata()
     assert meta['external']['connection_id'] == 'vector' and meta['external']['provider'] == 'litellm'
+
+
+async def test_disabled_writes_are_never_acknowledged_as_soft_deletion(gateway, monkeypatch):
+    monkeypatch.setattr(config, 'RELRAG_MANAGED_STORAGE', False)
+    with pytest.raises(RuntimeError, match='disabled'):
+        await relrag_obo.delete_relrag_file_reference('file', USER)
+    assert gateway == []

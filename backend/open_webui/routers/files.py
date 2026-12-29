@@ -793,7 +793,9 @@ async def count_user_files(
 async def delete_all_files(
     request: Request, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
 ):
-    if RELRAG_MANAGED_STORAGE or getattr(Storage, 'relrag_managed', False) is True:
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+
+    if RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID or getattr(Storage, 'relrag_managed', False) is True:
         raise HTTPException(409, 'Bulk deletion is disabled for managed storage.')
     result = await Files.delete_all_files(db=db)
     if result:
@@ -1525,6 +1527,8 @@ async def delete_file_by_id(
         or await has_access_to_file(id, 'write', user, db=db)
     ):
         managed = _managed_file(file)
+        if managed and not RELRAG_MANAGED_STORAGE:
+            raise HTTPException(409, 'RelRAG storage is read-only.')
         chat_index = relrag_chat.has_chat_index(file)
         if chat_index:
             if file.user_id != user.id:
