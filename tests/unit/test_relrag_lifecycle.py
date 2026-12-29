@@ -547,9 +547,13 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
     )
     state.links.add(('other', shared.id))
     monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', False)
-    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[first, shared]))
+
+    async def remaining(*args, **kwargs):
+        return [f for f in (first, shared) if ('kb', f.id) in state.links]
+
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(side_effect=remaining))
     monkeypatch.setattr(Knowledges, 'get_directory_by_id', AsyncMock(return_value=SimpleNamespace(knowledge_id='kb')))
-    monkeypatch.setattr(Knowledges, 'get_files_by_id_and_directory_id', AsyncMock(return_value=[first, shared]))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id_and_directory_id', AsyncMock(side_effect=remaining))
     monkeypatch.setattr(Knowledges, 'delete_directory', AsyncMock(return_value=True))
     monkeypatch.setattr(Knowledges, 'reset_knowledge_by_id', AsyncMock(return_value=state.kb))
 
@@ -569,8 +573,10 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
     Knowledges.delete_directory.assert_not_called()
     Knowledges.reset_knowledge_by_id.assert_not_called()
     # Locks are acquired in UUID order. A shared unlink can precede the failed
-    # last-file operation. Its replay on retry must target the same membership.
-    if shared.id < first.id:
+    # last-file operation. Remote and local memberships agree after a partial failure.
+    assert ('other', shared.id) in state.links
+    assert (('kb', shared.id) in state.links) != shared_first
+    if shared_first:
         state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
     else:
         state.sync.assert_not_awaited()
@@ -580,8 +586,8 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
     state.remote.assert_awaited_once_with(first.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
     assert state.db.add.call_args.args[0].file_id == first.id
     assert shared.id in state.records and first.id not in state.records
-    if operation == 'sync' and shared_first:
-        # Sync already committed this detach. The retry skips the missing link.
+    if shared_first:
+        # The retry skips previously committed removals.
         assert ('kb', shared.id) not in state.links and ('other', shared.id) in state.links
         state.sync.assert_not_awaited()
     else:
@@ -715,3 +721,25 @@ async def test_managed_metadata_never_contains_pre_migration_extraction(state):
     assert 'content' not in FileModelResponse.model_validate(item, from_attributes=True).data
     assert 'content' not in (await files.get_file_by_id(item.id, USER, state.db))['data']
     assert item.data['content'] == 'stale'
+
+
+async def test_managed_read_and_rename_after_switching_off_writes(state, monkeypatch):
+    from open_webui import config
+
+    item = await upload(state, knowledge_id='kb')
+    item.data['content'] = 'old SQL text'
+    monkeypatch.setattr(config, 'RELRAG_S3_COLLECTION_ID', 'index')
+    monkeypatch.setattr(files, 'RELRAG_MANAGED_STORAGE', False)
+    monkeypatch.setattr(files, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    monkeypatch.setattr(relrag_obo, 'get_relrag_indexed_text', AsyncMock(return_value=None))
+    monkeypatch.setattr(Files, 'update_file_name_by_id', AsyncMock(return_value=item))
+    with pytest.raises(HTTPException) as denied:
+        await files.get_file_data_content_by_id(item.id, USER, state.db)
+    assert denied.value.status_code == 409
+    relrag_obo.get_relrag_indexed_text.assert_awaited_once_with(item.id, USER)
+    rename = files.FileRenameForm(filename='New.txt')
+    with pytest.raises(HTTPException):
+        await files.rename_file_by_id(None, item.id, rename, SimpleNamespace(id='reader', role='admin'), state.db)
+    Files.update_file_name_by_id.assert_not_awaited()
+    renamed = await files.rename_file_by_id(None, item.id, rename, USER, state.db)
+    assert 'content' not in renamed.data

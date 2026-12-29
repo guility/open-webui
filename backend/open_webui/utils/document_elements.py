@@ -175,15 +175,31 @@ def _decode_text(raw, ext):
 def _text(raw, ext):
     text = _decode_text(raw, ext)
     if ext in ('md', 'markdown'):
-        start = 0
-        for match in re.finditer(r'!\[[^\]]*\]\((data:image/[^)]+)\)', text):
-            if start < match.start():
-                yield 'text', text[start : match.start()]
-            yield from _inline(match[1])
-            start = match.end()
-        text = text[start:]
-    if text:
+        yield from _markdown(text)
+    elif text:
         yield 'text', text
+
+
+def _markdown(text, asset=None):
+    references = {m[1].strip().casefold(): m[2] for m in re.finditer(r'(?m)^\s*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?', text)}
+    last = 0
+    for match in re.finditer(r'!\[([^\]]*)\](?:\(([^)]+)\)|\[([^\]]*)\])|<img\b[^>]*>', text, re.IGNORECASE):
+        if match.start() > last:
+            yield 'text', text[last : match.start()]
+        if match[0].startswith('<'):
+            yield from _markup(match[0], asset)
+            last = match.end()
+            continue
+        src_url = match[2] or references.get((match[3] or match[1]).strip().casefold())
+        if not src_url or (asset is None and not src_url.strip().strip('<>').startswith('data:')):
+            yield 'text', match[0]
+            last = match.end()
+            continue
+        src_url = src_url.strip().strip('<>')
+        yield from (_inline(src_url) if src_url.startswith('data:') else asset(src_url))
+        last = match.end()
+    if text[last:]:
+        yield 'text', text[last:]
 
 
 def _archive_assets(raw, epub):
@@ -221,22 +237,7 @@ def _archive_assets(raw, epub):
             if epub:
                 yield from _markup(text, asset)
                 continue
-            references = {
-                m[1].strip().casefold(): m[2] for m in re.finditer(r'(?m)^\s*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?', text)
-            }
-            last = 0
-            for match in re.finditer(r'!\[([^\]]*)\](?:\(([^)]+)\)|\[([^\]]*)\])', text):
-                if match.start() > last:
-                    yield 'text', text[last : match.start()]
-                src_url = match[2] or references.get((match[3] or match[1]).strip().casefold())
-                if not src_url:
-                    last = match.end()
-                    continue
-                src_url = src_url.strip().strip('<>')
-                yield from (_inline(src_url) if src_url.startswith('data:') else asset(src_url))
-                last = match.end()
-            if text[last:]:
-                yield 'text', text[last:]
+            yield from _markdown(text, asset)
 
 
 def _fictionbook(raw):

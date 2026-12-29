@@ -81,3 +81,24 @@ async def test_global_reset_detaches_only_managed_links_before_removing_the_cata
         await retrieval.reset_vector_db(None, admin, None)
         Knowledges.delete_all_knowledge.assert_awaited_once()
     state.sync.assert_awaited_once_with('kb', ['doc'], admin, operation='remove')
+
+
+async def test_global_reset_treats_the_second_managed_base_as_last(state, monkeypatch):
+    file = await test_relrag_lifecycle.upload(state, knowledge_id='kb')
+    other = state.kb.model_copy(update={'id': 'other'})
+    state.links.add(('other', file.id))
+    monkeypatch.setattr(config, 'RELRAG_MANAGED_STORAGE', True)
+    monkeypatch.setattr(Knowledges, 'get_knowledge_bases', AsyncMock(return_value=[state.kb, other]))
+    monkeypatch.setattr(
+        Knowledges, 'get_knowledge_by_id', AsyncMock(side_effect=lambda id, **kw: state.kb if id == 'kb' else other)
+    )
+    monkeypatch.setattr(Knowledges, 'get_membership_file_names', AsyncMock(return_value={file.id: file.filename}))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[file]))
+    monkeypatch.setattr(Knowledges, 'delete_all_knowledge', AsyncMock(return_value=True))
+    monkeypatch.setattr(retrieval, 'publish_event', AsyncMock())
+    monkeypatch.setattr(retrieval, 'ASYNC_VECTOR_DB_CLIENT', AsyncMock())
+    admin = SimpleNamespace(role='admin', id=state.kb.user_id)
+    await retrieval.reset_vector_db(None, admin, state.db)
+    state.sync.assert_awaited_once_with('kb', [file.id], admin, operation='remove')
+    state.remote.assert_awaited_once_with(file.id, admin, mode='trash', knowledge_id='other', keep_blob=False)
+    assert not state.links and file.id not in state.records

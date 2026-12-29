@@ -624,6 +624,17 @@ async def test_indexed_quote_needs_explicit_version_and_range(chat, element):
         )
 
 
+def test_zipped_markdown_mixed_image_syntax_preserves_order():
+    from open_webui.utils.document_elements import _elements
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as z:
+        for name in ['a', 'b', 'c']:
+            z.writestr(name + '.png', name.encode())
+        z.writestr('p.md', '![A](a.png) <img alt="X" src="b.png"> ![C][third]\n[third]: c.png')
+    assert [data for kind, data in _elements('book.zip', stream.getvalue()) if kind == 'image'] == [b'a', b'b', b'c']
+
+
 def test_zipped_markdown_reference_resolves_the_image():
     from open_webui.utils.document_elements import _elements
 

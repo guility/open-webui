@@ -173,9 +173,11 @@ async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bo
                     raise HTTPException(500, 'Failed to remove the file record.')
             elif retire:
                 to_delete.add(file.id)
-            elif batch and (file.meta or {}).get('relrag_chat') and db is not None:
+            elif batch:
+                # Commit each shared unlink as soon as the remote index confirms it.
+                # The next base in a global reset must see the updated parent set.
                 if not await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, file.id, db=db):
-                    raise HTTPException(500, 'Failed to detach private attachment.')
+                    raise HTTPException(500, 'Failed to detach file from knowledge base.')
         elif managed:
             await relrag_memberships.change(knowledge.id, user, 'remove', [file.id])
         elif delete_files and await _prepare_file_deletion(knowledge.id, file, user, db):

@@ -829,9 +829,7 @@ async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSess
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    from open_webui.config import RELRAG_S3_COLLECTION_ID
-
-    managed = bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+    managed = _managed_file(file)
     if await _local_file_read(id, file, user, db, managed):
         if managed:
             payload = file.model_dump()
@@ -962,6 +960,12 @@ def _native_preview_version(path: Path, source: str) -> str:
     return f'local:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}'
 
 
+def _managed_file(file):
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+
+    return bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+
+
 async def _local_file_read(id, file, user, db, managed):
     return (
         file.user_id == user.id
@@ -972,7 +976,6 @@ async def _local_file_read(id, file, user, db, managed):
 
 async def _can_read_original(id, file, user, db, *, citation=False):
     """Recheck both grants before serving bytes, even for cached or named downloads."""
-    from open_webui.config import RELRAG_S3_COLLECTION_ID
     from open_webui.retrieval.relrag_obo import get_relrag_file_view
 
     if not file or relrag_chat.hidden(file, user.id):
@@ -980,7 +983,7 @@ async def _can_read_original(id, file, user, db, *, citation=False):
     if relrag_chat.is_private(file):
         state = await relrag_chat.request(file, user, params={'view': 'status'})
     else:
-        managed = bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+        managed = _managed_file(file)
         if not await _local_file_read(id, file, user, db, managed):
             return False
         if not managed:
@@ -1010,11 +1013,7 @@ async def get_relrag_view(
     if relrag_chat.is_private(file):
         result = await relrag_chat.request(file, user, params={'view': view}, binary=view == 'preview')
     else:
-        if not (
-            RELRAG_MANAGED_STORAGE
-            and is_relrag_file(file, S3_BUCKET_NAME)
-            and await _local_file_read(id, file, user, db, managed=True)
-        ):
+        if not (_managed_file(file) and await _local_file_read(id, file, user, db, managed=True)):
             raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
         try:
             result = await get_relrag_file_view(id, user, view)
@@ -1130,11 +1129,11 @@ async def get_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if await _local_file_read(id, file, user, db, is_relrag_file(file, S3_BUCKET_NAME)):
+    if await _local_file_read(id, file, user, db, _managed_file(file)):
         if relrag_chat.is_private(file):
             return {'content': await relrag_chat.content(file, user)}
         content = (file.data or {}).get('content', '')
-        if RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
+        if _managed_file(file):
             from open_webui.retrieval.relrag_obo import get_relrag_indexed_text
 
             try:
@@ -1179,8 +1178,12 @@ async def update_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
-        if relrag_chat.is_private(file) or (RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME)):
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
+        if relrag_chat.is_private(file) or (_managed_file(file)):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail='RelRAG-managed files are immutable. Upload the updated file as a new file.',
@@ -1289,7 +1292,7 @@ async def get_file_content_by_id(
             # Keep this after the ACL on Open WebUI upgrades. RelRAG blob keys are
             # content-addressed, so a hit needs neither an S3 download nor a local copy.
             headers = {}
-            if preview and not attachment and RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
+            if preview and not attachment and _managed_file(file):
                 headers = _preview_headers(user.id, id, file.path)
                 if _preview_matches(if_none_match, headers):
                     return Response(status_code=304, headers=headers)
@@ -1471,7 +1474,11 @@ async def rename_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
         result = await Files.update_file_name_by_id(id, form_data.filename, db=db)
         if result:
             await publish_event(
@@ -1481,6 +1488,9 @@ async def rename_file_by_id(
                 subject_id=id,
                 data={'filename': form_data.filename},
             )
+            if _managed_file(file):
+                data = {k: v for k, v in (result.data or {}).items() if k != 'content'}
+                return result.model_copy(update={'data': data})
             return result
         else:
             raise HTTPException(
@@ -1509,8 +1519,12 @@ async def delete_file_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
-        managed = RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME)
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
+        managed = _managed_file(file)
         chat_index = relrag_chat.has_chat_index(file)
         if chat_index:
             if file.user_id != user.id:
@@ -1521,7 +1535,7 @@ async def delete_file_by_id(
         if managed:
             from open_webui.routers.knowledge import is_relrag_managed_knowledge, soft_delete_relrag_file
 
-            if file.user_id != user.id and user.role != 'admin':
+            if file.user_id != user.id and not (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL):
                 raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
             await soft_delete_relrag_file(file, user)
         if chat_index:
