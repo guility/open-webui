@@ -35,6 +35,7 @@ from open_webui.models.knowledge import (
     KnowledgeDirectoryModel,
     KnowledgeFileListResponse,
     KnowledgeForm,
+    KnowledgeMembershipChanged,
     KnowledgeResponse,
     Knowledges,
     KnowledgeUserResponse,
@@ -2764,7 +2765,12 @@ async def delete_knowledge_by_id(
     # Remove knowledge base embedding
     await remove_knowledge_base_metadata_embedding(id)
 
-    result = await Knowledges.delete_knowledge_by_id(id=id, db=db)
+    try:
+        result = await Knowledges.delete_knowledge_by_id(
+            id=id, db=db, require_empty=is_relrag_managed_knowledge(knowledge)
+        )
+    except KnowledgeMembershipChanged as exc:
+        raise HTTPException(409, 'A file was added during deletion. Refresh and review the new contents.') from exc
     if result:
         await publish_event(
             request,

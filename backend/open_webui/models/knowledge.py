@@ -47,6 +47,10 @@ KNOWLEDGE_SORTABLE_FIELDS = {'name', 'created_at', 'updated_at'}
 # and still teach when the builder is gone.
 
 
+class KnowledgeMembershipChanged(Exception):
+    """A file was linked while the managed deletion was in progress."""
+
+
 class Knowledge(Base):
     __tablename__ = 'knowledge'
 
@@ -1036,15 +1040,25 @@ class KnowledgeTable:
             log.exception(e)
             return None
 
-    async def delete_knowledge_by_id(self, id: str, db: Optional[AsyncSession] = None) -> bool:
+    async def delete_knowledge_by_id(
+        self, id: str, db: Optional[AsyncSession] = None, *, require_empty: bool = False
+    ) -> bool:
         try:
             async with get_async_db_context(db) as db:
-                await AccessGrants.revoke_all_access('knowledge', id, db=db)
+                if require_empty:
+                    # The FK takes a key-share lock on insert. Keep the parent
+                    # locked until commit, including through grant revocation.
+                    await db.scalar(select(Knowledge.id).where(Knowledge.id == id).with_for_update())
+                    if await db.scalar(select(KnowledgeFile.id).where(KnowledgeFile.knowledge_id == id).limit(1)):
+                        raise KnowledgeMembershipChanged
+                await AccessGrants.revoke_all_access('knowledge', id, db=db, commit=not require_empty)
                 recipients = await delete_resource_comments('knowledge', [id], db=db)
                 await db.execute(delete(Knowledge).filter_by(id=id))
                 await db.commit()
                 await emit_changes(recipients)
                 return True
+        except KnowledgeMembershipChanged:
+            raise
         except Exception:
             return False
 

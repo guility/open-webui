@@ -952,3 +952,51 @@ async def test_directory_from_another_base_is_never_processed(state, directory):
     Knowledges.get_files_by_id_and_directory_id.assert_not_called()
     Knowledges.delete_directory.assert_not_called()
     state.remote.assert_not_awaited()
+
+
+@pytest.mark.parametrize('failure', [None, 409, 503])
+async def test_delete_whole_base_as_editor_archives_unparsed_and_keeps_shared(state, monkeypatch, failure):
+    last = await upload(state, content=b'unsupported', knowledge_id='kb')
+    shared = await upload(state, content=b'shared', knowledge_id='kb')
+    state.links.add(('other', shared.id))
+    editor = SimpleNamespace(id='editor', role='user')
+    monkeypatch.setattr(knowledge.AccessGrants, 'has_access', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[shared, last]))
+    monkeypatch.setattr(Knowledges, 'delete_knowledge_by_id', AsyncMock(return_value=True))
+    monkeypatch.setattr(knowledge.Models, 'get_all_models', AsyncMock(return_value=[]))
+    monkeypatch.setattr(knowledge, 'remove_knowledge_base_metadata_embedding', AsyncMock())
+    if failure:
+        request = httpx.Request('DELETE', 'https://example.test')
+        state.remote.side_effect = httpx.HTTPStatusError(
+            'internal', request=request, response=httpx.Response(failure, request=request)
+        )
+        with pytest.raises(HTTPException) as exc:
+            await knowledge.delete_knowledge_by_id(None, 'kb', editor, state.db)
+        assert exc.value.status_code == failure
+        assert ('kb', last.id) in state.links
+        knowledge.Models.get_all_models.assert_not_called()
+        Knowledges.delete_knowledge_by_id.assert_not_called()
+        state.db.add.assert_not_called()
+    else:
+        assert await knowledge.delete_knowledge_by_id(None, 'kb', editor, state.db)
+        Knowledges.get_files_by_id.assert_awaited_once_with('kb', db=state.db, strict=True)
+        state.remote.assert_awaited_once_with(last.id, editor, mode='trash', knowledge_id='kb', keep_blob=False)
+        state.sync.assert_awaited_once_with('kb', [shared.id], editor, operation='remove')
+        assert state.db.add.call_args.args[0].file_id == last.id
+        assert state.links == {('other', shared.id)} and set(state.records) == {shared.id}
+        assert Knowledges.delete_knowledge_by_id.await_args.kwargs['require_empty'] is True
+    assert ('other', shared.id) in state.links
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+async def test_delete_whole_managed_base_does_not_bypass_file_editor(state, monkeypatch):
+    monkeypatch.setattr(knowledge, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    monkeypatch.setattr(knowledge.Models, 'get_all_models', AsyncMock(return_value=[]))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[]))
+    monkeypatch.setattr(Knowledges, 'delete_knowledge_by_id', AsyncMock(return_value=True))
+    monkeypatch.setattr(knowledge, 'remove_knowledge_base_metadata_embedding', AsyncMock())
+    with pytest.raises(HTTPException) as exc:
+        await knowledge.delete_knowledge_by_id(None, 'kb', SimpleNamespace(id='other', role='admin'), state.db)
+    assert exc.value.status_code in (400, 403)
+    Knowledges.get_files_by_id.assert_not_called()
+    Knowledges.delete_knowledge_by_id.assert_not_called()

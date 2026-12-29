@@ -191,3 +191,26 @@ async def test_directory_http_preserves_other_knowledge_and_allows_restore_to_pa
         assert await links() == kept | {('kb', 'last', 'parent')}
         assert not await db.get(RetainedFile, 'last')
         assert (await db.get(File, 'last')).user_id == 'uploader'
+
+
+async def test_final_kb_delete_checks_concurrent_upload_before_revoking_access(db, monkeypatch):
+    from open_webui.models import knowledge as model
+
+    revoke = AsyncMock()
+    monkeypatch.setattr(AccessGrants, 'revoke_all_access', revoke)
+    monkeypatch.setattr(model, 'delete_resource_comments', AsyncMock(return_value=set()))
+    monkeypatch.setattr(model, 'emit_changes', AsyncMock())
+    db.add(File(id='late', user_id='uploader', filename='late.txt', **TIMES))
+    db.add(KnowledgeFile(id='link', knowledge_id='kb', file_id='late', user_id='uploader', **TIMES))
+    await db.flush()
+    with pytest.raises(model.KnowledgeMembershipChanged):
+        await model.Knowledges.delete_knowledge_by_id('kb', db=db, require_empty=True)
+    revoke.assert_not_called()
+    assert await db.get(Knowledge, 'kb') and await db.get(KnowledgeFile, 'link')
+    await db.delete(await db.get(KnowledgeFile, 'link'))
+    await db.flush()
+    assert await model.Knowledges.delete_knowledge_by_id('kb', db=db, require_empty=True)
+    revoke.assert_awaited_once_with('knowledge', 'kb', db=db, commit=False)
+    db.expire_all()
+    assert not await db.get(Knowledge, 'kb')
+    assert await db.get(Knowledge, 'other')
