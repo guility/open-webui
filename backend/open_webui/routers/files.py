@@ -829,9 +829,15 @@ async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSess
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
-        if RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
-            file.meta = {**(file.meta or {}), 'relrag_managed': True}
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+
+    managed = bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+    if await _local_file_read(id, file, user, db, managed):
+        if managed:
+            payload = file.model_dump()
+            payload['data'] = {k: v for k, v in (file.data or {}).items() if k != 'content'}
+            payload['meta'] = {**(file.meta or {}), 'relrag_managed': True}
+            return {**payload, 'full_text': False}
         config = await Config.get_many(
             'rag.full_context_char_threshold', 'rag.full_text_threshold_type', 'rag.tiktoken_encoding_name', db=db
         )
@@ -1124,7 +1130,7 @@ async def get_file_data_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _local_file_read(id, file, user, db, is_relrag_file(file, S3_BUCKET_NAME)):
         if relrag_chat.is_private(file):
             return {'content': await relrag_chat.content(file, user)}
         content = (file.data or {}).get('content', '')

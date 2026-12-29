@@ -20,7 +20,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def preview(monkeypatch, tmp_path):
     user = SimpleNamespace(id='reader', role='user')
-    doc = SimpleNamespace(id='d', filename='book.doc', path='s3://bucket/blobs/v1', meta={}, user_id='owner')
+    doc = SimpleNamespace(id='d', filename='book.doc', path='s3://bucket/blobs/' + 'a' * 64, meta={}, user_id='owner')
     path = tmp_path / doc.filename
     path.write_bytes(b'first')
     storage = Mock(return_value=str(path))
@@ -75,7 +75,7 @@ def test_reopen_validates_access_and_version_before_reusing_bytes(preview, url):
     assert preview.get(url, headers=headers).status_code == 200
     preview.user.id = 'reader'
     if 'content' in url:
-        preview.doc.path = 's3://bucket/blobs/v2'
+        preview.doc.path = 's3://bucket/blobs/' + 'b' * 64
         preview.path.write_bytes(b'next')
     else:
         preview.rendition.return_value = None

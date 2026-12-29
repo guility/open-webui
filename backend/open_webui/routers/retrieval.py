@@ -155,6 +155,12 @@ log = logging.getLogger(__name__)
 # and let us not mistake the loudest answer for the wisest.
 
 
+def _managed_index(file):
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
+
+    return bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+
+
 def get_ef(
     engine: str,
     embedding_model: str,
@@ -1733,7 +1739,7 @@ async def index_file(
     # local collection or copied into SQL by the native processing endpoints.
     if relrag_chat.hidden(file, user.id):
         raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
-    if relrag_chat.is_private(file) or is_relrag_file(file, S3_BUCKET_NAME):
+    if relrag_chat.is_private(file) or _managed_index(file):
         raise HTTPException(409, 'Upload a separate copy to a native knowledge base.')
     if file and file.user_id != user.id and user.role != 'admin':
         if not await has_access_to_file(file.id, 'write', user, db=db):
@@ -3075,7 +3081,7 @@ async def reindex_unlinked_file_vectors(request: Request, user, progress=None) -
             async with get_async_db() as db:
                 file = await Files.get_file_by_id(file_id, db=db)
                 # A private attachment must never be copied into a local vector collection.
-                if file and not relrag_chat.is_private(file) and not is_relrag_file(file, S3_BUCKET_NAME):
+                if file and not relrag_chat.is_private(file) and not _managed_index(file):
                     await reindex_file(request, file, user, db)
         except Exception as e:
             log.error(f'Error reindexing file {file_id}: {e}')
@@ -3237,12 +3243,20 @@ async def reset_vector_db(
     from open_webui.config import RELRAG_MANAGED_STORAGE
 
     if RELRAG_MANAGED_STORAGE:
-        from open_webui.retrieval import relrag_memberships
-        from open_webui.routers.knowledge import is_relrag_managed_knowledge
+        from open_webui.routers.knowledge import (
+            _prepare_file_removals,
+            _verify_knowledge_write_access,
+            is_relrag_managed_knowledge,
+        )
 
-        for knowledge in await Knowledges.get_knowledge_bases(db=db):
-            if is_relrag_managed_knowledge(knowledge):
-                await relrag_memberships.detach_all(knowledge.id, user, db)
+        managed = [kb for kb in await Knowledges.get_knowledge_bases(db=db) if is_relrag_managed_knowledge(kb)]
+        # Verify every grant before the first remote write.
+        for kb in managed:
+            await _verify_knowledge_write_access(kb.id, user, db)
+            await Knowledges.get_membership_file_names(kb.id, db=db)
+        for kb in managed:
+            files = await Knowledges.get_files_by_id(kb.id, db=db, strict=True)
+            await _prepare_file_removals(kb, files, user, db, delete_files=False, batch=True)
     await ASYNC_VECTOR_DB_CLIENT.reset()
     await Knowledges.delete_all_knowledge(db=db)
     await publish_event(
@@ -3346,7 +3360,7 @@ async def process_files_batch(
                     )
                 )
                 continue
-            if relrag_chat.is_private(db_file) or is_relrag_file(db_file, S3_BUCKET_NAME):
+            if relrag_chat.is_private(db_file) or _managed_index(db_file):
                 file_errors.append(
                     BatchProcessFilesResult(
                         file_id=file.id, status='failed', error='Upload a separate copy to a native knowledge base.'

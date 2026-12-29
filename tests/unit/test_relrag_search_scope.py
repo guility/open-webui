@@ -489,7 +489,9 @@ async def test_grep_uses_only_ready_text_in_mixed_kb(monkeypatch, state):
     monkeypatch.setattr(builtin.Groups, 'get_groups_by_member_id', AsyncMock(return_value=[]))
     monkeypatch.setattr(Knowledges, 'get_knowledge_by_id', AsyncMock(return_value=collection()))
     local = SimpleNamespace(id='local', filename='local.txt', path='local', data={'content': 'foo local'})
-    indexed = SimpleNamespace(id='a', filename='a.txt', path='s3://bucket/blobs/a', data={'content': 'foo stale'})
+    indexed = SimpleNamespace(
+        id='a', filename='a.txt', path='s3://bucket/blobs/' + 'a' * 64, data={'content': 'foo stale'}
+    )
     monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[local, indexed]))
     monkeypatch.setattr(relrag_obo, 'get_relrag_file_view', AsyncMock(return_value={'status': state}))
     read = AsyncMock(return_value='foo fresh')

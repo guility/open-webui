@@ -320,7 +320,7 @@ async def test_click_exact_relrag_quote_rechecks_reader_and_version(chat, monkey
     item = {'source': source.id, 'element': 'indexed', 'start': 6, 'end': 13, 'version': info['version']}
     card, output = await chat.make(
         'html',
-        [item, item, {'source': source.id, 'element': 'text:1'}],
+        [item, item, {'source': source.id, 'element': 'text:1', 'cite_only': True}],
         content='<a href="https://unsafe.invalid/">bad</a>',
     )
     assert card['bibliography'] and '<quote>' not in str(card)
@@ -471,7 +471,7 @@ async def test_focus_maps_to_actual_slide_sheet_and_pdf_page_without_ordinal_dri
 async def test_citation_styles_use_saved_preference_with_single_document_override(chat):
     src = chat.add('Protocol.txt', b'Text', indexed='Text')
     src.meta['data'] = {'author': 'Ivanov', 'title': 'Protocol study', 'year': '2025'}
-    args = dict(title='X', format='md', blocks=[{'source': src.id, 'element': 'text:1'}])
+    args = dict(title='X', format='md', blocks=[{'source': src.id, 'element': 'text:1', 'cite_only': True}])
     user = {**OWNER, 'settings': {'ui': {'documentCitationStyle': 'apa'}}}
 
     async def export(**opts):
@@ -607,11 +607,12 @@ async def test_bitmap_as_svg_has_links_and_remains_reusable(chat):
 
 
 @pytest.mark.asyncio
-async def test_indexed_quote_needs_explicit_version_and_range(chat):
+@pytest.mark.parametrize('element', ['indexed', 'text:1'])
+async def test_indexed_quote_needs_explicit_version_and_range(chat, element):
     text = 'Before quote after'
     doc = chat.add('notes.txt', text.encode(), indexed=text)
     info = await chat.call(builtin.list_document_elements, source=doc.id)
-    block = {'source': doc.id, 'element': 'indexed'}
+    block = {'source': doc.id, 'element': element}
     for opts in (
         {},
         {'start': 7, 'end': 12},
@@ -623,10 +624,22 @@ async def test_indexed_quote_needs_explicit_version_and_range(chat):
         )
 
 
+def test_zipped_markdown_reference_resolves_the_image():
+    from open_webui.utils.document_elements import _elements
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as z:
+        z.writestr('media/x.png', b'slide')
+        z.writestr('book/p.md', 'Слайд ![caption][ID]\n[id]: ../media/x.png'.encode('cp1251'))
+    parts = list(_elements('book.zip', stream.getvalue()))
+    assert parts[:2] == [('text', 'Слайд '), ('image', b'slide')]
+
+
 def test_text_catalog_reads_legacy_cyrillic():
     from open_webui.utils.document_elements import _elements
 
-    assert list(_elements('notes.txt', 'Цитата'.encode('cp1251'))) == [('text', 'Цитата')]
+    for ext in ['txt', 'md', 'markdown']:
+        assert list(_elements('notes.' + ext, 'Цитата'.encode('cp1251'))) == [('text', 'Цитата')]
 
 
 @pytest.mark.parametrize('ext', ['zip', 'epub', 'fb2', 'tiff'])

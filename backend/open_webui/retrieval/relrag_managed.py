@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, StrictBool
@@ -29,11 +30,15 @@ def is_relrag_blob(file, bucket: str | None) -> bool:
 
 
 def is_relrag_file(file, bucket: str | None) -> bool:
-    return (
-        is_relrag_blob(file, bucket)
-        and (getattr(file, 'meta', None) or {}).get('relrag_managed', file.path.startswith(f's3://{bucket}/blobs/'))
-        is True
-    )
+    if not is_relrag_blob(file, bucket):
+        return False
+    meta = getattr(file, 'meta', None) or {}
+    if isinstance(meta, BaseModel):
+        meta = meta.model_dump()
+    if 'relrag_managed' in meta:
+        return meta['relrag_managed'] is True
+    # A user-configured S3 prefix alone is not an ownership marker.
+    return bool(re.fullmatch(r'[a-f0-9]{64}', file.path.removeprefix(f's3://{bucket}/blobs/')))
 
 
 def is_relrag_connection(connection: dict, provider: str | None = None) -> bool:

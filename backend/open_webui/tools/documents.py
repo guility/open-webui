@@ -313,7 +313,7 @@ async def create_document(
     :param blocks: Ordered objects like [{"heading":"Report"},{"text":"Intro"},{"rows":[["Item","Qty"],["A",2]]},
         {"slide":"Next title"},{"source":"FILE_ID","element":"image:1"}]. Use JSON numbers for numeric cells.
         To copy use source with optional element and version from list_document_elements.
-        Copy an indexed RelRAG quote with version, zero-based start and exclusive end. Select only the passage.
+        Copy a RelRAG text or indexed quote with version, zero-based start and exclusive end. Select only the passage.
         To cite a paraphrase without copying the source, follow the text with a source block with cite_only=true.
         Use the generate_image /api/v1/files/ID/content URL as source for pictures.
         To attach files in an EML draft use {"source":"FILE_ID","attachment":true}.
@@ -421,6 +421,9 @@ async def show_citation(file_id, version, locator, user, *, viewer=False):
             link = {'label': 'Открыть вложение', 'url': f'{refs.public_base()}/api/v1/files/{file_id}/content'}
             return html_document(name, f'<h2>{escape(name)}</h2><p>{caption}</p>' + refs.anchor(link))
         else:
+            # A verified read can display a full element referenced by a paraphrase.
+            # The restricted copy path is only used for document creation.
+            info.pop('reference', None)
             block = {'source': file_id, 'version': version, **refs.selection(locator)}
             job = dict(
                 format='html',

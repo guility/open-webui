@@ -48,7 +48,7 @@ def gateway(monkeypatch):
 @pytest.mark.parametrize('view', ['status', 'preview', 'content'])
 @pytest.mark.parametrize('code', [401, 403, 429, 502, 504])
 async def test_file_gateway_errors_keep_status_without_leaking_details(monkeypatch, view, code):
-    file = SimpleNamespace(user_id=USER.id, path='s3://bucket/blobs/test', data={})
+    file = SimpleNamespace(user_id=USER.id, path='s3://bucket/blobs/' + 'a' * 64, data={})
     monkeypatch.setattr(files_router.Files, 'get_file_by_id', AsyncMock(return_value=file))
     monkeypatch.setattr(files_router, 'RELRAG_MANAGED_STORAGE', True)
     monkeypatch.setattr(files_router, 'S3_BUCKET_NAME', 'bucket')

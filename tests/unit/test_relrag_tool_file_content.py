@@ -40,7 +40,7 @@ async def test_managed_knowledge_tool_uses_relrag_indexed_text_before_local_load
     file = SimpleNamespace(
         id='file-123',
         filename='report.pdf',
-        path='s3://managed-bucket/blobs/content-addressed-key',
+        path='s3://managed-bucket/blobs/' + 'a' * 64,
         data={},
         meta={'content_type': 'application/pdf'},
     )

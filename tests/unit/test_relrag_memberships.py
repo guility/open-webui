@@ -33,7 +33,7 @@ async def test_search_does_not_load_extracted_data_or_tolerate_missing_file(data
     sender = AsyncMock()
     monkeypatch.setattr(relrag_obo, 'sync_relrag_knowledge_memberships', sender)
     with pytest.raises(ValueError, match='Incomplete'):
-        await relrag_memberships.detach_all(kb.id, USER, db)
+        await Knowledges.get_membership_file_names(kb.id, db=db)
     sender.assert_not_called()
 
 
@@ -66,7 +66,10 @@ async def test_global_reset_detaches_only_managed_links_before_removing_the_cata
     monkeypatch.setattr(Knowledges, 'delete_all_knowledge', AsyncMock(return_value=True))
     monkeypatch.setattr(retrieval, 'publish_event', AsyncMock())
     monkeypatch.setattr(retrieval, 'ASYNC_VECTOR_DB_CLIENT', AsyncMock())
-    admin = SimpleNamespace(role='admin', id='admin')
+    admin = SimpleNamespace(role='admin', id=state.kb.user_id)
+    file = SimpleNamespace(id='doc', path='s3://bucket/blobs/' + 'c' * 64, meta={'relrag_managed': True})
+    state.links.update([('kb', 'doc'), ('shared', 'doc')])
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[file]))
     if offline:
         state.sync.side_effect = httpx.ReadTimeout('timeout')
         with pytest.raises(HTTPException) as error:

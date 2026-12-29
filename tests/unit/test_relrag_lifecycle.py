@@ -61,6 +61,11 @@ def state(monkeypatch):
     storage.relrag_domain = 'test'
     storage.dedup_secret = b'x' * 32
     storage.s3_client = Mock(put_object=Mock(side_effect=put_object), head_object=Mock(side_effect=head_object))
+
+    def copy_object(Bucket, Key, CopySource):
+        objects[Bucket, Key] = dict(objects[CopySource['Bucket'], CopySource['Key']], Key=Key)
+
+    storage.s3_client.copy_object.side_effect = copy_object
     storage.s3_client.get_object.side_effect = lambda Bucket, Key: {'Body': io.BytesIO(objects[Bucket, Key]['Body'])}
     monkeypatch.setattr(LocalStorageProvider, 'delete_file', Mock())
     for router in [files, knowledge]:
@@ -125,7 +130,10 @@ def state(monkeypatch):
         AsyncMock(
             side_effect=lambda file, **kw: (
                 {k for k, f in links if f == file.id},
-                any(other.id != file.id and other.path == file.path for other in records.values()),
+                any(
+                    other.id != file.id and other.path == file.path and not other.meta.get('relrag_managed')
+                    for other in records.values()
+                ),
             )
         ),
         raising=False,
@@ -523,14 +531,20 @@ async def test_legacy_file_flag_for_detail_and_workspace_and_fresh_indexed_text(
     monkeypatch.setattr(relrag_obo, 'get_relrag_indexed_text', AsyncMock(return_value='fresh'))
     result = await knowledge.get_knowledge_files_by_id('kb', user=USER, db=None)
     assert result.model_dump()['items'][0]['meta']['relrag_managed'] is True
-    assert (await files.get_file_by_id(file.id, USER, None))['meta']['relrag_managed'] is True
+    detail = await files.get_file_by_id(file.id, USER, None)
+    assert detail['meta']['relrag_managed'] is True
+    assert 'content' not in detail['data'] and 'content' not in result.items[0].data
     assert await files.get_file_data_content_by_id(file.id, USER, None) == {'content': 'fresh'}
 
 
 @pytest.mark.parametrize('operation', ['reset', 'directory', 'sync'])
-async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(state, monkeypatch, operation):
-    first = await upload(state, knowledge_id='kb')
-    shared = await upload(state, knowledge_id='kb')
+@pytest.mark.parametrize('shared_first', [True, False])
+async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
+    state, monkeypatch, operation, shared_first
+):
+    first, shared = sorted(
+        [await upload(state, knowledge_id='kb') for _ in range(2)], key=lambda f: f.id, reverse=shared_first
+    )
     state.links.add(('other', shared.id))
     monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', False)
     monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[first, shared]))
@@ -563,10 +577,15 @@ async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(
     state.sync.reset_mock()
     state.remote.reset_mock(side_effect=True)
     await run()
-    state.remote.assert_awaited_once_with(first.id, USER, mode='trash', knowledge_id='kb', keep_blob=True)
+    state.remote.assert_awaited_once_with(first.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
     assert state.db.add.call_args.args[0].file_id == first.id
     assert shared.id in state.records and first.id not in state.records
-    state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
+    if operation == 'sync' and shared_first:
+        # Sync already committed this detach. The retry skips the missing link.
+        assert ('kb', shared.id) not in state.links and ('other', shared.id) in state.links
+        state.sync.assert_not_awaited()
+    else:
+        state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
 
 
 async def test_upload_after_trash_has_independent_storage_lifetime(state, monkeypatch):
@@ -610,11 +629,14 @@ async def test_stale_promotion_confirms_membership_after_manifest_conflict(state
 
     def publish(**obj):
         if obj['Bucket'] == 'ingress':
+            state.objects['ingress', obj['Key']] = {'Body': b'{"pending_key":"winner"}'}
             raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
         state.put_object(**obj)
 
     state.storage.s3_client.put_object.side_effect = publish
     await knowledge.link_relrag_file(state.kb, file, None, USER, None)
+    discarded = state.storage.s3_client.delete_object.call_args.kwargs['Key']
+    assert discarded.startswith(f'pending/openwebui/{file.id}/')
     state.sync.assert_awaited_once_with('kb', [file.id], USER, operation='add')
 
 
@@ -625,3 +647,71 @@ async def test_attachment_cannot_be_republished_while_retained(state):
     with pytest.raises(HTTPException) as exc:
         await knowledge.link_relrag_file(state.kb, file, None, USER, state.db)
     assert exc.value.status_code == 409 and not state.links
+
+
+async def test_accepted_manifest_survives_gc_before_first_worker_read(state):
+    first = await upload(state, knowledge_id='kb')
+    await knowledge.remove_file_from_knowledge_by_id(
+        None, 'kb', knowledge.KnowledgeFileIdForm(file_id=first.id), False, USER, state.db
+    )
+    second = await upload(state, knowledge_id='kb')
+    manifest = json.loads(state.objects['ingress', f'__relrag_refs/openwebui/{second.id}.json']['Body'])
+    del state.objects['bucket', manifest['blob_key']]
+    assert state.objects['bucket', manifest['pending_key']]['Body'] == b'hello'
+
+
+async def test_no_admin_bypass_for_managed_attachment_or_bulk_changes(state, monkeypatch):
+    original = await upload(state, knowledge_id='kb')
+    monkeypatch.setattr(knowledge, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    admin = SimpleNamespace(id='other', role='admin')
+    for action in (
+        knowledge._verify_knowledge_write_access('kb', admin, state.db),
+        knowledge._verify_attach_access(state.kb, original, admin, state.db),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            await action
+        assert denied.value.status_code == 403
+    state.remote.assert_not_awaited()
+    state.sync.assert_not_awaited()
+
+
+async def test_deleting_kb_trashes_last_reference_only(state, monkeypatch):
+    only, shared = [await upload(state, knowledge_id='kb') for _ in range(2)]
+    state.links.add(('other', shared.id))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[only, shared]))
+    monkeypatch.setattr(Knowledges, 'delete_knowledge_by_id', AsyncMock(return_value=True))
+    monkeypatch.setattr(knowledge.Models, 'get_all_models', AsyncMock(return_value=[]))
+    monkeypatch.setattr(knowledge, 'remove_knowledge_base_metadata_embedding', AsyncMock())
+    await knowledge.delete_knowledge_by_id(None, 'kb', USER, state.db)
+    assert only.id not in state.records and shared.id in state.records
+    state.remote.assert_awaited_once_with(only.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
+    state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')
+
+
+async def test_normal_bucket_prefix_is_not_a_managed_file():
+    from open_webui.retrieval.relrag_managed import is_relrag_file
+
+    assert not is_relrag_file(SimpleNamespace(path='s3://bucket/blobs/uuid_name.txt', meta={}), 'bucket')
+
+
+async def test_retention_survives_failed_second_removal(state):
+    files = [await upload(state, knowledge_id='kb') for _ in range(2)]
+    first, second = sorted(files, key=lambda f: f.id)
+    state.remote.side_effect = [2000000000, RuntimeError('offline')]
+    with pytest.raises(HTTPException) as error:
+        await knowledge._prepare_file_removals(state.kb, files, USER, state.db, delete_files=True, batch=True)
+    assert error.value.status_code == 503
+    assert first.id not in state.records and ('kb', first.id) not in state.links
+    assert ('kb', second.id) in state.links and second.id in state.records
+    assert state.db.add.call_args.args[0].file_id == first.id
+    Files.delete_file_by_id.assert_awaited_once_with(first.id, db=state.db)
+
+
+async def test_managed_metadata_never_contains_pre_migration_extraction(state):
+    from open_webui.models.files import FileModelResponse
+
+    item = await upload(state, knowledge_id='kb')
+    item.data['content'] = 'stale'
+    assert 'content' not in FileModelResponse.model_validate(item, from_attributes=True).data
+    assert 'content' not in (await files.get_file_by_id(item.id, USER, state.db))['data']
+    assert item.data['content'] == 'stale'

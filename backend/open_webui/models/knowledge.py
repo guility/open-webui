@@ -947,8 +947,13 @@ class KnowledgeTable:
             return set(), False
         parents = await db.scalars(select(KnowledgeFile.knowledge_id).where(KnowledgeFile.file_id == file.id))
         # An independent upload (including a private chat) may use the same canonical S3 object.
-        other = await db.scalar(select(File.id).where(File.id != file.id, File.path == file.path).limit(1))
-        return set(parents), other is not None
+        # Other indexed copies have logical_file rows. Only an independent
+        # personal/legacy owner requires a pin outside RelRAG's own GC check.
+        others = await db.scalars(select(File.meta).where(File.id != file.id, File.path == file.path))
+        independent = any(
+            (meta or {}).get('relrag_managed') is not True or (meta or {}).get('relrag_chat') is True for meta in others
+        )
+        return set(parents), independent
 
     async def remove_file_from_knowledge_by_id(
         self, knowledge_id: str, file_id: str, db: Optional[AsyncSession] = None, *, commit: bool = True

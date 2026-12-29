@@ -74,7 +74,7 @@ async def test_removing_last_kb_link_does_not_delete_the_original_attachment(sta
         id='attachment',
         user_id=USER.id,
         meta={'relrag_chat': True, 'relrag_managed': True},
-        path='s3://bucket/blobs/test',
+        path='s3://bucket/blobs/' + 'a' * 64,
     )
     state.records[file.id] = file
     state.links.add((state.kb.id, file.id))

@@ -238,7 +238,14 @@ class S3StorageProvider(StorageProvider):
         if not hmac.compare_digest(staged, path):
             raise ValueError('S3 blob does not match the uploaded file')
         blob_key = self._extract_s3_key(path)
+        # The previous owner of the same blob can expire before this manifest
+        # reaches the worker. Keep a per-publication original until its commit.
+        pending = f'pending/openwebui/{file.id}/{uuid.uuid4().hex}'
+        self.s3_client.copy_object(
+            Bucket=self.bucket_name, Key=pending, CopySource={'Bucket': self.bucket_name, 'Key': blob_key}
+        )
         manifest = {
+            'pending_key': pending,
             'version': 1,
             'external_ref_id': file.id,
             'blob_key': blob_key,
@@ -265,6 +272,17 @@ class S3StorageProvider(StorageProvider):
             # The caller must reconcile the other membership before reporting success.
             if exc.response.get('Error', {}).get('Code') not in {'412', 'PreconditionFailed'}:
                 raise
+            # A retried PUT may itself have won before its connection broke.
+            # Discard only a losing copy, never the one named by the winner.
+            obj = self.s3_client.get_object(
+                Bucket=self.ingress_bucket_name, Key=f'__relrag_refs/openwebui/{file.id}.json'
+            )['Body']
+            try:
+                winner = json.loads(obj.read(65536))
+            finally:
+                obj.close()
+            if winner.get('pending_key') != pending:
+                self.s3_client.delete_object(Bucket=self.bucket_name, Key=pending)
             return False
         return True
 

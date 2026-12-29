@@ -162,13 +162,18 @@ def _eml(raw):
             yield 'image', part.get_payload(decode=True)
 
 
-def _text(raw, ext):
+def _decode_text(raw, ext):
     try:
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError:
-        if ext != 'txt':
+        if ext not in ('txt', 'md', 'markdown'):
             raise
         text = raw.decode('cp1251')
+    return text
+
+
+def _text(raw, ext):
+    text = _decode_text(raw, ext)
     if ext in ('md', 'markdown'):
         start = 0
         for match in re.finditer(r'!\[[^\]]*\]\((data:image/[^)]+)\)', text):
@@ -212,15 +217,22 @@ def _archive_assets(raw, epub):
             if not name.lower().endswith(('.xhtml', '.htm', '.html') if epub else ('.md', '.markdown')):
                 continue
             directory = posixpath.dirname(name)
-            text = src.read(name).decode('utf-8-sig')
+            text = _decode_text(src.read(name), 'html' if epub else 'md')
             if epub:
                 yield from _markup(text, asset)
                 continue
+            references = {
+                m[1].strip().casefold(): m[2] for m in re.finditer(r'(?m)^\s*\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?', text)
+            }
             last = 0
-            for match in re.finditer(r'!\[[^\]]*\]\(([^)]+)\)', text):
+            for match in re.finditer(r'!\[([^\]]*)\](?:\(([^)]+)\)|\[([^\]]*)\])', text):
                 if match.start() > last:
                     yield 'text', text[last : match.start()]
-                src_url = match[1].strip().strip('<>')
+                src_url = match[2] or references.get((match[3] or match[1]).strip().casefold())
+                if not src_url:
+                    last = match.end()
+                    continue
+                src_url = src_url.strip().strip('<>')
                 yield from (_inline(src_url) if src_url.startswith('data:') else asset(src_url))
                 last = match.end()
             if text[last:]:
@@ -366,11 +378,6 @@ def select(job, archive, block):
         text = _indexed(info, archive)
         if not text:
             raise ValueError('No RelRAG text available')
-        if 'reference' in info and block.get('cite_only') not in (True, 'true'):
-            if not all(k in block for k in ('version', 'start', 'end')):
-                raise ValueError('Choose a version and explicit start and end for an indexed quotation')
-            if int(block['start']) == 0 and int(block['end']) == len(text):
-                raise ValueError('Choose a passage instead of the complete index')
         selected = [('text', text)]
     else:
         entries = _inventory(info, archive)
@@ -378,6 +385,11 @@ def select(job, archive, block):
             raise ValueError('Unknown element. Check list_document_elements or attach the file to a draft.')
         selected = [entries[key]] if key else entries.values()
     for kind, value in selected:
+        if kind == 'text' and 'reference' in info and block.get('cite_only') not in (True, 'true'):
+            if not key or not all(k in block for k in ('version', 'start', 'end')):
+                raise ValueError('Choose a version and explicit start and end for a RelRAG quotation')
+            if int(block['start']) == 0 and int(block['end']) == len(value):
+                raise ValueError('Choose a passage instead of the complete text')
         value = _slice(kind, value, key, block)
         if kind == 'svg' and job['format'] not in ('svg', 'png', 'jpg'):
             yield 'image', raster(value, vector=True)

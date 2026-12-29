@@ -23,7 +23,7 @@ async def test_file_content_endpoint_reads_empty_managed_file_content_from_relra
     user = SimpleNamespace(id='user-1', role='user')
     file = SimpleNamespace(
         user_id=user.id,
-        path='s3://managed-bucket/blobs/content-addressed-key',
+        path='s3://managed-bucket/blobs/' + 'a' * 64,
         data={},
     )
     monkeypatch.setattr(files_router.Files, 'get_file_by_id', AsyncMock(return_value=file))
@@ -59,7 +59,7 @@ async def test_file_content_endpoint_reports_managed_file_still_indexing(monkeyp
     user = SimpleNamespace(id='user-1', role='user')
     file = SimpleNamespace(
         user_id=user.id,
-        path='s3://managed-bucket/blobs/content-addressed-key',
+        path='s3://managed-bucket/blobs/' + 'a' * 64,
         data={},
     )
     monkeypatch.setattr(files_router.Files, 'get_file_by_id', AsyncMock(return_value=file))

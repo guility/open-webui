@@ -28,6 +28,11 @@ settings against an isolated database and dedicated buckets first.
    to match the RelRAG domain. Keep this second secret separate from the
    signing secret. Enable `RELRAG_MANAGED_STORAGE=true`. Private memory and
    saved chat attachments have a separate `RELRAG_PRIVATE_STORAGE` setting.
+   Enable versioning on the ingress bucket only. Allow the adapter to copy
+   within the blob bucket. Each accepted manifest has a recovery copy under
+   `pending/openwebui/` until the worker commits its reference. Upgrade the
+   worker first. After an interrupted publication, reconcile pending keys
+   against outstanding manifests before removing any abandoned copies.
 5. In the admin settings choose the external connection and storage under
    Documents. Check its collection and access before reindexing. Persisted
    choices can override environment defaults. Keep original files available
@@ -51,7 +56,9 @@ hidden. Before expiry, a current editor of that knowledge base can call
 `POST /api/v1/knowledge/{knowledge_id}/file/restore` with
 `{"file_id":"<file id>"}`. The administrator controls the grace period in
 RelRAG (45 days by default). Object collection runs asynchronously.
-There is no additional restoration control in the interface.
+Restoration requires that this knowledge base still exists. Deleting the
+knowledge base itself also archives unique uploads, but does not recreate a
+deleted knowledge base. There is no additional restoration control in the interface.
 
 ## Local checks
 

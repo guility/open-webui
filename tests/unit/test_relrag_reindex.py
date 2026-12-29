@@ -64,7 +64,7 @@ def ctx(monkeypatch):
     doc = SimpleNamespace(
         id='doc',
         filename='doc.txt',
-        path='s3://bucket/blobs/mock',
+        path='s3://bucket/blobs/' + 'a' * 64,
         meta={'file_hash': hashlib.sha256(b'original').hexdigest()},
         data={},
     )

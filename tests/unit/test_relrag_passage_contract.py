@@ -86,7 +86,7 @@ async def test_outage_stops_attachment_and_native_tool_even_after_a_hit(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize('view', ['status', 'preview'])
 async def test_derivatives_obey_file_access(monkeypatch, view):
-    file = SimpleNamespace(path='s3://bucket/blobs/item', user_id='owner')
+    file = SimpleNamespace(path='s3://bucket/blobs/' + 'a' * 64, user_id='owner')
     monkeypatch.setattr(files.Files, 'get_file_by_id', AsyncMock(return_value=file))
     monkeypatch.setattr(files, 'RELRAG_MANAGED_STORAGE', True)
     monkeypatch.setattr(files, 'S3_BUCKET_NAME', 'bucket')
@@ -111,7 +111,7 @@ async def test_read_window_and_model_numbering(monkeypatch):
     result = {'id': 'file', 'filename': 'sample.txt', 'knowledge_id': 'other'}
     await builtin._attach_relrag_passages(
         result,
-        SimpleNamespace(id='file', path='s3://bucket/blobs/path'),
+        SimpleNamespace(id='file', path='s3://bucket/blobs/' + 'a' * 64),
         USER,
         [{'type': 'collection', 'id': 'kb'}],
         5,

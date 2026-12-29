@@ -4,7 +4,6 @@ from typing import Literal
 
 import httpx
 from fastapi import HTTPException
-from open_webui.models.knowledge import Knowledges
 from open_webui.retrieval import relrag_obo
 
 
@@ -27,9 +26,3 @@ async def change(knowledge_id: str, user, operation: Literal['add', 'remove'], f
         raise HTTPException(502, 'Invalid RelRAG knowledge membership acknowledgement.') from exc
     except (RuntimeError, httpx.HTTPError) as exc:
         raise HTTPException(503, 'Unable to synchronize knowledge membership with RelRAG.') from exc
-
-
-async def detach_all(knowledge_id: str, user, db) -> None:
-    """Explicit reset/delete only. A failed read can never turn into an empty replacement."""
-    names = await Knowledges.get_membership_file_names(knowledge_id, db=db)
-    await change(knowledge_id, user, 'remove', list(names))

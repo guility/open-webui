@@ -157,14 +157,25 @@ async def _prepare_file_deletion(knowledge_id, file, user, db) -> bool:
     return True
 
 
-async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bool) -> set[str]:
+async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bool, batch=False) -> set[str]:
     """The native retention flag applies to native uploads only."""
     managed = is_relrag_managed_knowledge(knowledge)
     to_delete = set()
     for file in sorted(files, key=lambda item: item.id):
         if managed and is_relrag_file(file, S3_BUCKET_NAME):
-            if await _remove_managed_membership(knowledge.id, file, user, db):
+            retire = await _remove_managed_membership(knowledge.id, file, user, db)
+            if batch and retire:
+                # Commit each archive with its detach and file deletion. A later
+                # OBO failure must not roll back the preceding recovery record.
+                if not await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, file.id, db=db, commit=False):
+                    raise HTTPException(500, 'Failed to detach file from knowledge base.')
+                if not await _delete_local_file_resource(file, db):
+                    raise HTTPException(500, 'Failed to remove the file record.')
+            elif retire:
                 to_delete.add(file.id)
+            elif batch and (file.meta or {}).get('relrag_chat') and db is not None:
+                if not await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, file.id, db=db):
+                    raise HTTPException(500, 'Failed to detach private attachment.')
         elif managed:
             await relrag_memberships.change(knowledge.id, user, 'remove', [file.id])
         elif delete_files and await _prepare_file_deletion(knowledge.id, file, user, db):
@@ -1870,7 +1881,7 @@ async def update_knowledge_by_id(
             resource_id=knowledge.id,
             permission='write',
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1944,7 +1955,7 @@ async def update_knowledge_access_by_id(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2159,6 +2170,8 @@ async def get_knowledge_files_by_id(
         for item in result.items:
             if item.meta is not None and not hasattr(item.meta, 'relrag_managed'):
                 item.meta.relrag_managed = True
+                if item.data:
+                    item.data = {k: v for k, v in item.data.items() if k != 'content'}
     return result
 
 
@@ -2235,7 +2248,9 @@ async def _verify_attach_access(knowledge, file: FileModel, user, db) -> None:
         raise HTTPException(403, ERROR_MESSAGES.ACCESS_PROHIBITED)
     # First publication makes the file immutable, so a shared chat's read
     # grant alone must not allow changing the owner's personal attachment.
-    if user.role == 'admin' or file.user_id == user.id:
+    if file.user_id == user.id or (
+        user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge))
+    ):
         return
     publishing = is_relrag_managed_knowledge(knowledge) and not is_relrag_file(file, S3_BUCKET_NAME)
     if not await has_access_to_file(file.id, 'write' if publishing else 'read', user, db=db):
@@ -2304,7 +2319,7 @@ async def add_file_to_knowledge_by_id(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2413,7 +2428,7 @@ async def update_file_from_knowledge_by_id(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2687,7 +2702,7 @@ async def delete_knowledge_by_id(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2696,7 +2711,8 @@ async def delete_knowledge_by_id(
 
     log.info('Deleting knowledge base: %s (name: %s)', id, knowledge.name)
     if is_relrag_managed_knowledge(knowledge):
-        await relrag_memberships.detach_all(id, user, db)
+        managed_files = await Knowledges.get_files_by_id(id, db=db, strict=True)
+        await _prepare_file_removals(knowledge, managed_files, user, db, delete_files=False, batch=True)
 
     # Get all models
     models = await Models.get_all_models(db=db)
@@ -2781,7 +2797,7 @@ async def reset_knowledge_by_id(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2800,7 +2816,7 @@ async def reset_knowledge_by_id(
             log.debug(e)
             pass
 
-    to_delete = await _prepare_file_removals(knowledge, files, user, db, delete_files=True)
+    to_delete = await _prepare_file_removals(knowledge, files, user, db, delete_files=True, batch=True)
     for file in files:
         if file.id in to_delete:
             await _delete_local_file_resource(file, db)
@@ -2985,8 +3001,8 @@ async def sync_knowledge_cleanup(
     """
     knowledge = await _verify_knowledge_write_access(id, user, db)
 
-    # Remove deleted files
-    for file_id in form_data.file_ids:
+    # Keep the same lock order as reset and directory cleanup.
+    for file_id in sorted(set(form_data.file_ids)):
         file = await Files.get_file_by_id(file_id, db=db)
         if not file:
             continue
@@ -2998,7 +3014,7 @@ async def sync_knowledge_cleanup(
         delete_resource = file.id in await _prepare_file_removals(
             knowledge, [file], user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION
         )
-        if not await Knowledges.remove_file_from_knowledge_by_id(id, file_id, db=db):
+        if not await Knowledges.remove_file_from_knowledge_by_id(id, file_id, db=db, commit=not delete_resource):
             raise HTTPException(500, 'Failed to detach file from knowledge base.')
 
         if not is_relrag_managed_knowledge(knowledge):
@@ -3019,7 +3035,7 @@ async def sync_knowledge_cleanup(
         contents = []
         if is_relrag_managed_knowledge(knowledge):
             contents = await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
-        retired = await _prepare_file_removals(knowledge, contents, user, db, delete_files=False)
+        retired = await _prepare_file_removals(knowledge, contents, user, db, delete_files=False, batch=True)
         if not await Knowledges.delete_directory(dir_id, move_files_to_parent=False, db=db):
             raise HTTPException(500, 'Failed to delete directory.')
         for file in contents:
@@ -3061,7 +3077,7 @@ async def add_files_to_knowledge_batch(
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -3277,7 +3293,7 @@ async def _verify_knowledge_write_access(id: str, user, db: AsyncSession):
             permission='write',
             db=db,
         )
-        and user.role != 'admin'
+        and not (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not is_relrag_managed_knowledge(knowledge)))
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -3373,7 +3389,7 @@ async def delete_knowledge_directory(
     files = [] if move_files else await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
 
     to_delete = await _prepare_file_removals(
-        knowledge, files, user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION
+        knowledge, files, user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION, batch=True
     )
 
     success = await Knowledges.delete_directory(
