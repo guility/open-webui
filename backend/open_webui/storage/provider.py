@@ -1,4 +1,9 @@
 import logging
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
 import os
 import re
 import shutil
@@ -26,6 +31,10 @@ from open_webui.config import (
     S3_USE_ACCELERATE_ENDPOINT,
     STORAGE_PROVIDER,
     UPLOAD_DIR,
+    RELRAG_MANAGED_STORAGE,
+    RELRAG_S3_INGRESS_BUCKET,
+    RELRAG_S3_DEDUP_SECRET,
+    RELRAG_S3_DOMAIN,
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.utils.json_codec import JSONCodec
@@ -141,6 +150,14 @@ class S3StorageProvider(StorageProvider):
 
         self.bucket_name = S3_BUCKET_NAME
         self.key_prefix = S3_KEY_PREFIX if S3_KEY_PREFIX else ''
+        self.relrag_managed = RELRAG_MANAGED_STORAGE
+        self.ingress_bucket_name = RELRAG_S3_INGRESS_BUCKET
+        self.dedup_secret = (RELRAG_S3_DEDUP_SECRET or '').encode('utf-8')
+        self.relrag_domain = RELRAG_S3_DOMAIN
+        if self.relrag_managed and (not self.ingress_bucket_name or len(self.dedup_secret) < 32):
+            raise RuntimeError(
+                'RelRAG-managed S3 storage requires RELRAG_S3_INGRESS_BUCKET and a 32-byte RELRAG_S3_DEDUP_SECRET'
+            )
 
     @staticmethod
     def sanitize_tag_value(s: str) -> str:
@@ -149,6 +166,39 @@ class S3StorageProvider(StorageProvider):
 
     def upload_file(self, file: BinaryIO, filename: str, tags: Dict[str, str]) -> Tuple[int, str]:
         """Handles uploading of the file to S3 storage."""
+        if self.relrag_managed:
+            contents = file.read()
+            if not contents:
+                raise ValueError(ERROR_MESSAGES.EMPTY_CONTENT)
+            sha256 = hashlib.sha256(contents).digest()
+            dedup_key = hmac.new(self.dedup_secret, sha256, hashlib.sha256).hexdigest()
+            blob_key = f'blobs/{dedup_key}'
+            content_type = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+            try:
+                try:
+                    response = self.s3_client.head_object(Bucket=self.bucket_name, Key=blob_key)
+                except ClientError as error:
+                    code = str(error.response.get('Error', {}).get('Code', ''))
+                    if code not in {'404', 'NoSuchKey', 'NotFound'}:
+                        raise
+                    response = None
+                if response:
+                    stored_hash = (response.get('Metadata') or {}).get('sha256')
+                    if stored_hash and not hmac.compare_digest(stored_hash, sha256.hex()):
+                        raise RuntimeError('Content-addressed S3 key collision or corruption')
+                else:
+                    self.s3_client.put_object(
+                        Bucket=self.bucket_name,
+                        Key=blob_key,
+                        Body=contents,
+                        ContentType=content_type,
+                        Metadata={'sha256': sha256.hex(), 'relrag-domain': self.relrag_domain},
+                    )
+
+                return len(contents), f's3://{self.bucket_name}/{blob_key}'
+            except ClientError as e:
+                raise RuntimeError(f'Error uploading RelRAG-managed S3 file: {e}')
+
         size, file_path = LocalStorageProvider.upload_file(file, filename, tags)
         s3_key = os.path.join(self.key_prefix, filename)
         try:
@@ -168,11 +218,106 @@ class S3StorageProvider(StorageProvider):
         except ClientError as e:
             raise RuntimeError(f'Error uploading file to S3: {e}')
 
+    def publish_relrag_manifest(self, file, knowledge_id: str) -> None:
+        """Only publish after Open WebUI committed an authorized KB link."""
+        if not self.relrag_managed or not file.path.startswith(f's3://{self.bucket_name}/blobs/'):
+            raise ValueError('Expected a managed S3 blob')
+        blob_key = self._extract_s3_key(file.path)
+        # User-provided sync checksums are not proof of object identity, including
+        # when promoting an existing personal attachment to its first KB.
+        sha256 = file.meta['file_hash']
+        key = hmac.new(self.dedup_secret, bytes.fromhex(sha256), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(blob_key, f'blobs/{key}'):
+            raise ValueError('S3 blob does not match the uploaded file')
+        manifest = {
+            'version': 1,
+            'external_ref_id': file.id,
+            'blob_key': blob_key,
+            'sha256': sha256,
+            'filename': file.filename,
+            'content_type': mimetypes.guess_type(file.filename)[0] or 'application/octet-stream',
+            'metadata': {
+                'OpenWebUI-File-Id': file.id,
+                'OpenWebUI-User-Id': file.user_id,
+                'OpenWebUI-Original-Filename': file.filename,
+                'OpenWebUI-Knowledge-Id': knowledge_id,
+            },
+        }
+        try:
+            self.s3_client.put_object(
+                Bucket=self.ingress_bucket_name,
+                Key=f'__relrag_refs/openwebui/{file.id}.json',
+                Body=json.dumps(manifest, ensure_ascii=False).encode('utf-8'),
+                ContentType='application/json',
+                Metadata={'relrag-manifest': '1'},
+                IfNoneMatch='*',
+            )
+        except ClientError as exc:
+            # A competing attachment of this same immutable file already won.
+            if exc.response.get('Error', {}).get('Code') not in {'412', 'PreconditionFailed'}:
+                raise
+
+    def read_relrag_original(self, file_path: str) -> bytes:
+        """Keep on upgrade. Reindex without filling the shared preview cache."""
+        if not self.relrag_managed or not file_path.startswith(f's3://{self.bucket_name}/blobs/'):
+            raise ValueError('Expected a managed S3 blob')
+        return self._read_object(self._extract_s3_key(file_path))
+
+    def _read_object(self, key: str) -> bytes:
+        try:
+            body = self.s3_client.get_object(Bucket=self.bucket_name, Key=key)['Body']
+            try:
+                return body.read()
+            finally:
+                body.close()
+        except ClientError as exc:
+            raise RuntimeError('Could not retrieve the original from S3') from exc
+
+    @staticmethod
+    def _checked_upload_path(path: str) -> str:
+        # Keep on upgrade. RelRAG migrates KB originals only. Other uploads retain their
+        # local paths, including missing originals with a text fallback in the files API.
+        if (
+            os.path.dirname(path) != os.fspath(UPLOAD_DIR)
+            or os.path.basename(path) in ('', '.', '..')
+            or os.path.islink(path)
+            or (os.path.exists(path) and not os.path.isfile(path))
+        ):
+            raise ValueError('Original is outside the configured storage')
+        return path
+
+    def copy_relrag_original(self, file) -> tuple[str, str]:
+        """Stage a legacy upload without deleting its original or switching its SQL path."""
+        if not self.relrag_managed:
+            raise ValueError('Managed storage is disabled')
+        path = file.path
+        if path and path.startswith(f's3://{self.bucket_name}/'):
+            data = self._read_object(self._extract_s3_key(path))
+        elif path:
+            with open(self._checked_upload_path(path), 'rb') as source:
+                data = source.read()
+        elif file.filename.lower().endswith(('.txt', '.md', '.csv', '.html', '.htm')):
+            content = (file.data or {}).get('content')
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError('Missing native text')
+            data = content.encode('utf-8')
+        else:
+            raise ValueError('Original is outside the configured storage')
+        digest = hashlib.sha256(data).hexdigest()
+        if (file.meta or {}).get('file_hash') not in (None, '', digest):
+            raise ValueError('Native original checksum mismatch')
+        _, target = self.upload_file(io.BytesIO(data), file.filename, {})
+        return target, digest
+
     def get_file(self, file_path: str) -> str:
         """Handles downloading of the file from S3 storage."""
+        if self.relrag_managed and not file_path.startswith(f's3://{self.bucket_name}/'):
+            return self._checked_upload_path(file_path)
         try:
             s3_key = self._extract_s3_key(file_path)
             local_file_path = self._get_local_file_path(s3_key)
+            if self.relrag_managed:
+                self._checked_upload_path(local_file_path)
             # download_file's temp name caps characters, not bytes, so non-ASCII names can exceed NAME_MAX
             with open(local_file_path, 'wb') as local_file:
                 self.s3_client.download_fileobj(self.bucket_name, s3_key, local_file)
@@ -182,6 +327,14 @@ class S3StorageProvider(StorageProvider):
 
     def delete_file(self, file_path: str) -> None:
         """Handles deletion of the file from S3 storage."""
+        if self.relrag_managed and not file_path.startswith(f's3://{self.bucket_name}/'):
+            LocalStorageProvider.delete_file(self._checked_upload_path(file_path))
+            return
+        if self.relrag_managed and file_path.startswith(f's3://{self.bucket_name}/blobs/'):
+            # The canonical blob may have multiple logical references. RelRAG's
+            # logical-file delete API owns reference counting and physical GC.
+            LocalStorageProvider.delete_file(file_path)
+            return
         try:
             s3_key = self._extract_s3_key(file_path)
             self.s3_client.delete_object(Bucket=self.bucket_name, Key=s3_key)

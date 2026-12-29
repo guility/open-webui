@@ -19,6 +19,7 @@
 
 	import { createNewFeedback, getFeedbackById, updateFeedbackById } from '$lib/apis/evaluations';
 	import { getChatById } from '$lib/apis/chats';
+	import { prepareCitationSources, type CitationSource } from '$lib/utils/citationSource';
 	import { generateTags } from '$lib/apis';
 
 	import { config, settings, TTSWorker, user, visibleControls } from '$lib/stores';
@@ -103,7 +104,9 @@
 		};
 		done: boolean;
 		error?: boolean | { content: string };
-		sources?: string[];
+		feedbackId?: string;
+		sources?: CitationSource[];
+		citations?: CitationSource[];
 		code_executions?: {
 			uuid: string;
 			name: string;
@@ -211,7 +214,8 @@
 	export let onOpenPreview: ((code?: string) => void) | null = null;
 	export let onOpenPath: ((path: string, modelId?: string) => void) | null = null;
 
-	let citationsElement: HTMLDivElement;
+	let citationsElement: Citations;
+	$: citationView = prepareCitationSources(citationSources ?? []);
 
 	let contentContainerElement: HTMLDivElement;
 	let buttonsContainerElement: HTMLDivElement;
@@ -964,7 +968,8 @@
 									messageId={message.id}
 									content={message.content ?? ''}
 									output={message.output}
-									sources={citationSources}
+									sources={citationView.sources}
+									formatLegacyCitations={citationView.formatLegacyCitations}
 									floatingButtons={message?.done &&
 										!readOnly &&
 										($settings?.showFloatingActionButtons ?? true)}
@@ -1040,7 +1045,7 @@
 									bind:this={citationsElement}
 									id={message?.id}
 									{chatId}
-									sources={citationSources}
+									sources={citationView.sources}
 									{readOnly}
 								/>
 							{/if}

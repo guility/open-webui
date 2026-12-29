@@ -5,6 +5,9 @@
 	import type { i18n as i18nType } from 'i18next';
 	import { toast } from 'svelte-sonner';
 
+	import { relragSearchOptions, validEfSearch } from '$lib/apis/knowledge/storage';
+	import RelragSearchSettings from './RelragSearchSettings.svelte';
+	import RelragChunkSettings from './RelragChunkSettings.svelte';
 	import AccessControl from '$lib/components/workspace/common/AccessControl.svelte';
 	import Modal from '$lib/components/common/Modal.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
@@ -86,11 +89,8 @@
 	let editingConnection: ExternalKnowledgeConnection | null = null;
 	let showDeleteConfirm = false;
 	let accessGrants: any[] = [];
-	let testResult: {
-		documents?: string[];
-		metadatas?: Record<string, any>[];
-		distances?: number[];
-	} | null = null;
+	let verified = false;
+	let formVersion = 0;
 
 	let sourceForm = {
 		name: '',
@@ -108,9 +108,12 @@
 		tableName: 'document_chunk',
 		collectionField: 'collection_name',
 		rerank: false,
+		fusion: 'rrf',
+		search: relragSearchOptions(),
 		testQuery: ''
 	};
 
+	$: managedSearch = ['relrag', 'litellm'].includes(sourceForm.provider);
 	$: textSearch = TEXT_SEARCH_PROVIDERS.includes(sourceForm.provider);
 	$: connectionMode = listStores && textSearch && !editingItem;
 
@@ -160,11 +163,13 @@
 			dbName: '',
 			sourceName: '',
 			rerank: false,
+		fusion: 'rrf',
+		search: relragSearchOptions(),
 			testQuery: '',
 			...schemaDefaults(DEFAULT_PROVIDER)
 		};
 		accessGrants = [];
-		testResult = null;
+		markUntested();
 		storeOptions = [];
 		storeIds = [];
 		storeIdInput = '';
@@ -227,7 +232,9 @@
 			metadataField: sourceConfig.metadata_field ?? defaults.metadataField,
 			documentIdField: sourceConfig.document_id_field ?? defaults.documentIdField,
 			tableName: sourceConfig.table_name ?? defaults.tableName,
-			collectionField: sourceConfig.collection_field ?? defaults.collectionField
+			collectionField: sourceConfig.collection_field ?? defaults.collectionField,
+			fusion: connection.config?.fusion ?? 'rrf',
+			search: relragSearchOptions(connection.config)
 		};
 		storeIds = Array.isArray(sourceConfig.vector_store_ids)
 			? sourceConfig.vector_store_ids
@@ -241,7 +248,8 @@
 	};
 
 	const markUntested = () => {
-		testResult = null;
+		verified = false;
+		formVersion++;
 	};
 
 	const refresh = async () => {
@@ -269,6 +277,8 @@
 	};
 
 	const endpointPlaceholder = () => {
+		if (sourceForm.provider === 'relrag') return 'http://relrag-api:8000';
+		if (sourceForm.provider === 'litellm') return 'http://litellm-relrag:4000/v1';
 		if (sourceForm.provider === 'openai') {
 			return 'http://litellm:4000/v1';
 		}
@@ -292,7 +302,7 @@
 		provider: sourceForm.provider,
 		endpoint: sourceForm.endpoint,
 		auth_config:
-			sourceForm.provider === 'pgvector'
+			['pgvector', 'relrag'].includes(sourceForm.provider)
 				? {}
 				: sourceForm.apiKey
 					? { type: 'bearer', api_key: sourceForm.apiKey }
@@ -302,6 +312,14 @@
 		config: {
 			timeout: Number(sourceForm.timeout) || 30,
 			rerank: sourceForm.rerank,
+			// Keep on upgrade. Trusted LiteLLM search is configured in Documents only.
+			...(sourceForm.provider === 'relrag'
+				? {
+						fusion: sourceForm.fusion,
+						candidate_limit: editingConnection?.config?.candidate_limit,
+						...sourceForm.search
+					}
+				: {}),
 			...(sourceForm.provider === 'milvus' && sourceForm.dbName
 				? { db_name: sourceForm.dbName }
 				: {})
@@ -319,7 +337,7 @@
 			};
 		}
 
-		const config: Record<string, string> = {
+		const config: Record<string, string> = managedSearch ? {} : {
 			content_field: sourceForm.contentField.trim(),
 			...(sourceForm.vectorField.trim() ? { vector_field: sourceForm.vectorField.trim() } : {}),
 			...(sourceForm.metadataField.trim()
@@ -345,7 +363,9 @@
 	const testFormIsValid = () =>
 		!!sourceForm.endpoint.trim() &&
 		(textSearch ? storeIds.length > 0 : !!sourceForm.sourceName.trim()) &&
-		(textSearch ||
+		(sourceForm.provider !== 'relrag' || validEfSearch(sourceForm.search.ef_search)) &&
+		(sourceForm.provider !== 'litellm' || !!sourceForm.apiKey.trim() || !!editingConnection?.auth_configured) &&
+		(textSearch || managedSearch ||
 			(!!sourceForm.contentField.trim() &&
 				(sourceForm.provider === 'qdrant' || !!sourceForm.vectorField.trim()) &&
 				(sourceForm.provider !== 'pgvector' ||
@@ -409,7 +429,8 @@
 		}
 
 		testing = true;
-		testResult = null;
+		const version = formVersion;
+		verified = false;
 		const res = await testExternalKnowledgeSource(getAccessToken(), {
 			...(editingConnection?.id ? { connection_id: editingConnection.id } : {}),
 			connection: connectionPayload(),
@@ -417,17 +438,18 @@
 			query: sourceForm.testQuery,
 			count: 5
 		}).catch((error) => {
-			toast.error(`${error}`);
+			if (version === formVersion) toast.error(`${error}`);
 			return null;
 		});
-
-		if (res?.documents?.length) {
-			testResult = res;
-			toast.success($i18n.t('Test succeeded.'));
-		} else if (res) {
+		testing = false;
+		if (version !== formVersion || !res) return;
+		// Shared RelRAG probes run in an empty test KB. The server confirms whether it can be saved.
+		verified = res.can_save ?? Boolean(res.documents?.length);
+		if (verified) {
+			toast.success(res.documents?.length ? $i18n.t('Test succeeded.') : $i18n.t('Connection successful'));
+		} else {
 			toast.error($i18n.t('Test returned no results.'));
 		}
-		testing = false;
 	};
 
 	const createSource = async () => {
@@ -436,7 +458,7 @@
 			return;
 		}
 
-		if (!testResult?.documents?.length) {
+		if (!verified) {
 			// Earlier wording, kept so i18n:parse does not drop its translations: $i18n.t('Test must pass before a source is created.')
 			toast.error($i18n.t('Test the source before creating it.'));
 			return;
@@ -473,7 +495,7 @@
 			return;
 		}
 
-		if (!testResult?.documents?.length) {
+		if (!verified) {
 			toast.error($i18n.t('Test the source before saving it.'));
 			return;
 		}
@@ -668,6 +690,8 @@
 										selectClassName="text-sm"
 									>
 										<option value="openai">{$i18n.t('OpenAI-compatible')}</option>
+										<option value="relrag">RelRAG</option>
+										<option value="litellm">LiteLLM</option>
 										<option value="qdrant">Qdrant</option>
 										<option value="milvus">Milvus</option>
 										<option value="pgvector">pgvector</option>
@@ -763,7 +787,7 @@
 								</div>
 							</div>
 
-							{#if sourceForm.provider !== 'pgvector'}
+							{#if !['pgvector', 'relrag'].includes(sourceForm.provider)}
 								<div class="flex flex-col flex-1">
 									<div class="flex justify-between mb-0.5">
 										<label class="text-xs text-base-500" for="external-source-api-key"
@@ -828,7 +852,7 @@
 											? $i18n.t('Store IDs')
 											: textSearch
 												? $i18n.t('Vector Stores')
-												: $i18n.t('Collection')}</label
+												: sourceForm.provider === 'relrag' ? 'Search Index UUID' : sourceForm.provider === 'litellm' ? 'Vector Store ID' : $i18n.t('Collection')}</label
 									>
 								</div>
 								{#if textSearch}
@@ -884,13 +908,22 @@
 											class="w-full text-sm bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700"
 											bind:value={sourceForm.sourceName}
 											on:input={markUntested}
-											placeholder="research-docs"
+											placeholder={managedSearch ? 'c97613e4-5130-42fe-a956-19f24696d510' : 'research-docs'}
 											required
 										/>
 									</div>
 								{/if}
 							</div>
 						</div>
+
+						{#if managedSearch && editingItem && editingConnection && editingConnection.provider === sourceForm.provider}
+							{#key editingItem.id}
+								<RelragChunkSettings
+									connectionId={editingConnection.id}
+									knowledge={[{ id: editingItem.id, name: editingItem.name, connection_id: editingConnection.id }]}
+								/>
+							{/key}
+						{/if}
 
 						{#if sourceForm.provider === 'pgvector'}
 							<div class="flex gap-2 mt-2">
@@ -932,7 +965,65 @@
 							</div>
 						{/if}
 
-						{#if !textSearch}
+						{#if sourceForm.provider === 'relrag'}
+							<div class="flex gap-2 mt-2">
+								<div class="flex flex-col flex-1">
+									<label class="text-xs text-base-500 mb-0.5" for="relrag-fusion">Fusion</label>
+									<select id="relrag-fusion" class="w-full text-sm bg-transparent" bind:value={sourceForm.fusion} on:change={markUntested}>
+										<option value="rrf">Reciprocal Rank Fusion</option>
+										<option value="weighted">Weighted score</option>
+									</select>
+								</div>
+							</div>
+							<RelragSearchSettings
+								idPrefix="relrag"
+								bind:search={sourceForm.search}
+								on:change={markUntested}
+								on:input={markUntested}
+							/>
+						{/if}
+
+						{#if sourceForm.provider === 'pgvector'}
+							<div class="flex gap-2 mt-2">
+								<div class="flex flex-col flex-1">
+									<div class="flex justify-between mb-0.5">
+										<label class="text-xs text-base-500" for="external-source-table"
+											>{$i18n.t('Table')}</label
+										>
+									</div>
+									<div class="flex flex-1 items-center">
+										<input
+											id="external-source-table"
+											class="w-full text-sm bg-transparent outline-hidden placeholder:text-gray-300 dark:placeholder:text-gray-700"
+											bind:value={sourceForm.tableName}
+											on:input={markUntested}
+											placeholder="document_chunk"
+											required
+										/>
+									</div>
+								</div>
+
+								<div class="flex flex-col flex-1">
+									<div class="flex justify-between mb-0.5">
+										<label class="text-xs text-base-500" for="external-source-collection-field"
+											>{$i18n.t('Collection Field')}</label
+										>
+									</div>
+									<div class="flex flex-1 items-center">
+										<input
+											id="external-source-collection-field"
+											class="w-full text-sm bg-transparent outline-hidden placeholder:text-gray-300 dark:placeholder:text-gray-700"
+											bind:value={sourceForm.collectionField}
+											on:input={markUntested}
+											placeholder="collection_name"
+											required
+										/>
+									</div>
+								</div>
+							</div>
+						{/if}
+
+						{#if !textSearch && !managedSearch}
 							<div class="flex gap-2 mt-2">
 								<div class="flex flex-col flex-1">
 									<div class="flex justify-between mb-0.5">
@@ -1066,7 +1157,7 @@
 										</Tooltip>
 									</div>
 
-									{#if !textSearch}
+									{#if !textSearch && !managedSearch}
 										<div class="text-xs text-base-500 mt-1">
 											<!-- LICENSE covers this Open WebUI wordmark.
 										Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -1175,7 +1266,7 @@
 								disabled={creating ||
 									(connectionMode
 										? !sourceForm.name.trim() || !sourceForm.endpoint.trim()
-										: !sourceFormIsValid() || !testResult?.documents?.length)}
+										: !sourceFormIsValid() || !verified)}
 							>
 								{editingItem || editingConnection ? $i18n.t('Save') : $i18n.t('Create')}
 								{#if creating}<Spinner className="size-3" />{/if}

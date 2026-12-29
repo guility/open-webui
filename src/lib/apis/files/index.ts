@@ -1,6 +1,6 @@
 import { get } from 'svelte/store';
 import { WEBUI_API_BASE_URL } from '$lib/constants';
-import { socket } from '$lib/stores';
+import { socket, user } from '$lib/stores';
 
 export const uploadFile = async (
 	token: string,
@@ -432,23 +432,66 @@ export class FileContentError extends Error {
 	}
 }
 
+// Keep this across Open WebUI upgrades. Cache only immutable bytes, never a viewer,
+// a revocable URL, a PDF worker's transferable buffer or the last citation's position.
+const maxPreviewBytes = 64 * 1024 * 1024;
+const maxPreviewFiles = 8;
+type Preview = { etag: string; blob: Blob };
+let previews = new Map<string, Preview>();
+let previewOwner: string | undefined;
+user.subscribe((account) => {
+	if (previewOwner !== account?.id) {
+		previewOwner = account?.id;
+		previews = new Map();
+	}
+});
+
+const rememberPreview = (url: string, entry: Preview) => {
+	previews.delete(url);
+	if (entry.blob.size > maxPreviewBytes) return;
+	previews.set(url, entry);
+	let bytes = Array.from(previews.values()).reduce((sum, item) => sum + item.blob.size, 0);
+	for (const [key, item] of previews) {
+		if (bytes <= maxPreviewBytes && previews.size <= maxPreviewFiles) break;
+		previews.delete(key);
+		bytes -= item.blob.size;
+	}
+};
+
 export const getFileBlobById = async (
 	token: string,
 	id: string,
 	{
 		signal,
 		attachment = false,
-		filename
-	}: { signal?: AbortSignal; attachment?: boolean; filename?: string } = {}
+		filename,
+		preview,
+		reload = false
+	}: {
+		signal?: AbortSignal;
+		attachment?: boolean;
+		filename?: string;
+		preview?: 'original' | 'converted';
+		reload?: boolean;
+	} = {}
 ): Promise<Blob> => {
 	const suffix = filename ? `/${encodeURIComponent(filename)}` : `?attachment=${attachment}`;
-	const response = await fetch(
-		`${WEBUI_API_BASE_URL}/files/${encodeURIComponent(id)}/content${suffix}`,
-		{
-			headers: { ...(token && { authorization: `Bearer ${token}` }) },
-			signal
-		}
-	);
+	const base = `${WEBUI_API_BASE_URL}/files/${encodeURIComponent(id)}`;
+	const cache = preview && !filename && !attachment ? previews : null;
+	const url = cache
+		? base + (preview === 'converted' ? '/relrag/preview' : '/content?preview=true')
+		: `${base}/content${suffix}`;
+	const cached = reload ? undefined : cache?.get(url);
+	const headers = new Headers(token ? { authorization: `Bearer ${token}` } : {});
+	if (cached) headers.set('If-None-Match', cached.etag);
+	const response = await fetch(url, { headers, signal, cache: cache ? 'no-store' : 'default' });
+	signal?.throwIfAborted();
+	if (cache && cache !== previews) throw new DOMException('Session changed', 'AbortError');
+	if (response.status === 304 && cached) {
+		rememberPreview(url, cached);
+		return cached.blob;
+	}
+	cache?.delete(url);
 	if (!response.ok) {
 		const error = await response.json().catch(() => null);
 		throw new FileContentError(
@@ -456,7 +499,12 @@ export const getFileBlobById = async (
 			response.status
 		);
 	}
-	return response.blob();
+	const blob = await response.blob();
+	signal?.throwIfAborted();
+	if (cache && cache !== previews) throw new DOMException('Session changed', 'AbortError');
+	const etag = response.headers.get('ETag');
+	if (cache && response.status === 200 && etag) rememberPreview(url, { etag, blob });
+	return blob;
 };
 
 export const getFileIndexedText = async (

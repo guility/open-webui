@@ -81,7 +81,10 @@
 
 	export let done = true;
 	export let model = null;
+	/** @type {import('$lib/utils/citationSource').CitationSource[] | null} */
 	export let sources = null;
+	/** @type {((segment: string) => string) | undefined} */
+	export let formatLegacyCitations = undefined;
 
 	export let save = false;
 	export let preview = false;
@@ -141,7 +144,9 @@
 			? replaceOutsideCode(messageContent, (segment) =>
 					segment.replace(/\s*(\[(?:\d+(?:#[^,\]\s]+)?(?:,\s*\d+(?:#[^,\]\s]+)?)*)\])+/g, '')
 				)
-			: messageContent;
+			: formatLegacyCitations
+				? replaceOutsideCode(messageContent, formatLegacyCitations)
+				: messageContent;
 
 	const initialContent = content;
 	const initialOutputText = getOutputText(output);

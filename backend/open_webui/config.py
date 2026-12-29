@@ -168,6 +168,29 @@ S3_USE_ACCELERATE_ENDPOINT = os.getenv('S3_USE_ACCELERATE_ENDPOINT', 'false').lo
 S3_ADDRESSING_STYLE = os.getenv('S3_ADDRESSING_STYLE', None)
 S3_ENABLE_TAGGING = os.getenv('S3_ENABLE_TAGGING', 'false').lower() == 'true'
 
+# RelRAG-managed content-addressed S3 storage and OBO retrieval adapter
+RELRAG_MANAGED_STORAGE = os.getenv('RELRAG_MANAGED_STORAGE', 'false').lower() == 'true'
+# Keep on upgrade. Private indexes use the authenticated subject, never the default KB.
+RELRAG_PRIVATE_STORAGE = os.getenv('RELRAG_PRIVATE_STORAGE', 'false').lower() == 'true'
+RELRAG_S3_INGRESS_BUCKET = os.getenv('RELRAG_S3_INGRESS_BUCKET', None)
+RELRAG_S3_DEDUP_SECRET = os.getenv('RELRAG_S3_DEDUP_SECRET', None)
+RELRAG_S3_COLLECTION_ID = os.getenv('RELRAG_S3_COLLECTION_ID', None)
+RELRAG_S3_DOMAIN = os.getenv('RELRAG_S3_DOMAIN', 'public')
+RELRAG_API_URL = os.getenv('RELRAG_API_URL', 'http://relrag-api:8000').rstrip('/')
+RELRAG_PASSTHROUGH_API_KEY = os.getenv('RELRAG_PASSTHROUGH_API_KEY', '').strip()
+RELRAG_PASSTHROUGH_RESPONSE_FORMAT = os.getenv('RELRAG_PASSTHROUGH_RESPONSE_FORMAT', 'json').strip().lower()
+if RELRAG_PASSTHROUGH_RESPONSE_FORMAT not in ('json', 'msgpack'):
+    raise RuntimeError('RELRAG_PASSTHROUGH_RESPONSE_FORMAT must be json or msgpack')
+if RELRAG_PASSTHROUGH_API_KEY and not os.getenv('RELRAG_API_URL'):
+    raise RuntimeError('Set RELRAG_API_URL explicitly before enabling LiteLLM passthrough')
+RELRAG_OBO_HMAC_SECRET = os.getenv('RELRAG_OBO_HMAC_SECRET', None)
+RELRAG_OBO_OAUTH_PROVIDER = os.getenv('RELRAG_OBO_OAUTH_PROVIDER', '')
+
+
+def get_relrag_litellm_url() -> str:
+    return os.getenv('RELRAG_LITELLM_URL', '').rstrip('/')
+
+
 GCS_BUCKET_NAME = os.getenv('GCS_BUCKET_NAME', None)
 GOOGLE_APPLICATION_CREDENTIALS_JSON = os.getenv('GOOGLE_APPLICATION_CREDENTIALS_JSON', None)
 

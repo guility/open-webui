@@ -239,7 +239,7 @@ export function isToolResultError(value: unknown): boolean {
 }
 
 function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputItem) {
-	if (!callItem || !resultItem || callItem.name !== 'display_file') {
+	if (!callItem || !resultItem || !['display_file', 'create_document'].includes(callItem.name ?? '')) {
 		return null;
 	}
 
@@ -254,6 +254,7 @@ function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputI
 	}
 	const isMachineFile = result?.source === 'open_terminal' && !!result.machine_selector;
 	const isOpenWebUIFile = result?.source === 'open_webui';
+	if (callItem.name === 'create_document' && !isOpenWebUIFile) return null;
 	if (
 		!result ||
 		typeof result !== 'object' ||
@@ -265,6 +266,7 @@ function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputI
 		return null;
 	}
 
+	if (callItem.name === 'create_document') return { ...result, generated: true };
 	return result.page === undefined && args.page !== undefined
 		? { ...result, page: args.page }
 		: result;

@@ -11,6 +11,7 @@
 		type CitedSpan
 	} from '$lib/utils/citations';
 
+	import { getCitationTab, resolveCitation } from '$lib/utils/citationSource';
 	import CitationModal from './Citations/CitationModal.svelte';
 
 	const i18n = getContext('i18n');
@@ -34,14 +35,25 @@
 
 	// claim is the answer text the citation follows
 	export const showSourceModal = (sourceId, claim = '') => {
-		// "2#page", "2#3,2#4" and 2 all name citation number 2
-		const number = typeof sourceId === 'string' ? parseInt(sourceId.split('#')[0]) : sourceId;
-		const citation = citations.find((citation) => citation.number === number);
+		const citation = resolveCitation(citations, sourceId);
 		if (citation) openCitation(citation, sourceId, claim);
 	};
 
 	const openCitation = (citation, sourceId, claim = '') => {
-		console.log('Showing citation modal for:', citation);
+		// Preserve on upgrade. The native tab hosts the RelRAG viewer for every
+		// managed format, including converted files. Shared views have no tab host.
+		const tab = getCitationTab(citation);
+		if (tab) {
+			if (readOnly) {
+				selectedCitation = citation;
+				showCitationModal = true;
+			} else {
+				showTabs.set(true);
+				showEmbeds.set(true);
+				embed.set({ ...tab, chatId });
+			}
+			return;
+		}
 
 		// A cited file opens beside the chat, at the cited page when one is known. Web pages,
 		// and files that cannot be previewed, show their retrieved text in the popup.

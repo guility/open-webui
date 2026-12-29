@@ -11,6 +11,7 @@ import base64
 import logging
 import mimetypes
 import ntpath
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Literal, Optional, Union
@@ -42,6 +43,10 @@ from open_webui.models.notes import (
     matching_page,
 )
 from open_webui.models.users import UserModel, Users, UserSettings
+from open_webui.retrieval import relrag_chat
+from open_webui.retrieval.external import KnowledgeSearchUnavailable
+from open_webui.retrieval.relrag_citations import passage_metadata
+from open_webui.retrieval.relrag_managed import is_relrag_file
 from open_webui.retrieval.utils import filter_source_metadata, get_app_reranking_function, get_content_from_url
 from open_webui.routers.images import (
     CreateImageForm,
@@ -73,6 +78,7 @@ from open_webui.routers.memories import (
 from open_webui.routers.retrieval import search_web as _search_web
 from open_webui.socket.main import close_changed_note_documents, sio
 from open_webui.tools.visualizations import render_visualization  # noqa: F401 — re-exported
+from open_webui.tools.documents import create_document, list_document_elements  # noqa: F401 — re-exported
 from open_webui.tools.knowledge_fs import kb_exec  # noqa: F401 — re-exported
 from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.folders import has_folder_write_access
@@ -109,6 +115,8 @@ async def _has_read_access_to_file(
     """Check if a user can read a file via ownership, admin role, model attachment, or access grants."""
     user_id = user.get('id')
     user_role = user.get('role', 'user')
+    if relrag_chat.hidden(file, user_id):
+        return False
     if file.user_id == user_id or user_role == 'admin':
         return True
     if model_knowledge and any(item.get('type') == 'file' and item.get('id') == file.id for item in model_knowledge):
@@ -1063,6 +1071,8 @@ async def search_memories(
             ],
             ensure_ascii=False,
         )
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'search_memories error: {e}')
         return JSONCodec.dumps({'error': str(e)})
@@ -1924,6 +1934,7 @@ async def manage_artifact(
     - {"op": "edit", "path": "index.html", "old_text": "...", "new_text": "..."}: replace text that occurs exactly once. Prefer this to writing a file again.
     - {"op": "delete", "path": "old.js"}: remove a file or folder.
     The page is index.html. It may use other files by relative path, such as "assets/app.js"; build with relative paths too (vite build --base=./).
+    Use this for saved web pages, interactive apps and HTML presentations. For native files such as Word, Excel, PowerPoint or PDF use create_document when available, or a file-producing tool. Keep the requested format. For an HTML slide deck use static <section class="slide"> elements with h1 or h2 and editable text. Link to the returned url. For a downloadable presentation, use create_document with format pptx. Never invent file links or build a CDN download generator.
     The page runs in a sandbox without localStorage, cookies or access to Open WebUI. Scripts get window.openwebui instead:
     - await openwebui.get(key), await openwebui.set(key, value): JSON values saved with the artifact, the same for everyone who opens it; null removes a key. Only people who can edit the artifact can set, so handle a rejected set.
     - openwebui.watch(key, callback): calls back with the value now and whenever it changes, from anyone or from you.
@@ -1973,6 +1984,7 @@ async def manage_artifact(
                     'status': 'success',
                     'id': artifact.id,
                     'title': artifact.title,
+                    'url': f'/artifacts/{artifact.id}',
                     'files': [{'path': file['path'], 'size': file['size']} for file in artifact.data['files']],
                     'tools': [tool_summary(tool) for tool in artifact.data['tools']],
                 },
@@ -2918,6 +2930,30 @@ def _grep_file_models(
     return output
 
 
+def _is_relrag_tool_file(file) -> bool:
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID, S3_BUCKET_NAME
+
+    return bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+
+
+async def _get_knowledge_tool_file_content(file, user: dict) -> str:
+    if relrag_chat.is_private(file):
+        return await relrag_chat.content(file, UserModel(**user))
+    if not _is_relrag_tool_file(file):
+        content = (file.data or {}).get('content')
+        return content if isinstance(content, str) and content.strip() else ''
+
+    from open_webui.retrieval.relrag_obo import get_relrag_indexed_text
+
+    indexed_content = await get_relrag_indexed_text(file.id, UserModel(**user))
+    if indexed_content is not None:
+        file.data = {**(file.data or {}), 'content': indexed_content}
+        return indexed_content
+
+    # RelRAG owns extraction. Retain on upgrades to avoid an unrelated slim-loader error.
+    raise RuntimeError('Текст файла пока недоступен. Проверьте статус обработки в базе знаний.')
+
+
 async def list_chat_files(
     __request__: Request = None,
     __user__: dict = None,
@@ -3008,7 +3044,13 @@ async def grep_chat_files(
         if not files_to_search:
             return JSONCodec.dumps({'error': 'No accessible files found'})
 
+        for index, file in enumerate(files_to_search):
+            if relrag_chat.is_private(file):
+                text = await _get_knowledge_tool_file_content(file, __user__)
+                files_to_search[index] = file.model_copy(update={'data': {'content': text}})
         return await asyncio.to_thread(_grep_file_models, files_to_search, pattern, case_insensitive, count_only)
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'grep_chat_files error: {e}')
         return JSONCodec.dumps({'error': str(e)})
@@ -3028,7 +3070,7 @@ async def query_chat_files(
 
     :param query: The search query to find semantically relevant content
     :param file_id: Optional attached file ID to search within a single file
-    :param count: Maximum number of results to return, capped by the server RAG top k
+    :param count: Explicit maximum capped by RAG top k. Omit to include repeated timestamps in a private transcript.
     :return: JSON with relevant chunks containing content, source filename, and relevance score
     """
     if __request__ is None:
@@ -3078,11 +3120,19 @@ async def query_chat_files(
             'rag.full_context',
         )
         top_k = rag_config.get('rag.top_k') or 5
+        # For a single private search the retriever owns the bounded timestamp
+        # expansion. Preserve explicit, full-document and cross-file budgets.
+        expand_timecodes = (
+            count is None
+            and len(accessible) == 1
+            and relrag_chat.is_private(accessible[0][1])
+            and file_items[0].get('context') != 'full'
+        )
         count = top_k if count is None else max(1, min(count, top_k))
         full_context = all(item.get('context') == 'full' for item in file_items) or rag_config.get('rag.full_context')
 
         embedding_function = getattr(__request__.app.state, 'EMBEDDING_FUNCTION', None)
-        if not embedding_function and not full_context:
+        if not embedding_function and not full_context and not all(relrag_chat.is_private(f) for _, f in accessible):
             return JSONCodec.dumps({'error': 'Embedding function not configured'})
 
         user_model = UserModel(**__user__)
@@ -3103,6 +3153,7 @@ async def query_chat_files(
             hybrid_search=rag_config.get('rag.enable_hybrid_search'),
             full_context=full_context,
             user=user_model,
+            expand_timecodes=expand_timecodes,
         )
 
         chunks = []
@@ -3120,11 +3171,20 @@ async def query_chat_files(
                     'source': metadata.get('source', metadata.get('name', source_info.get('name', 'Unknown'))),
                     'file_id': metadata.get('file_id', source_info.get('id', '')),
                 }
+                # Preserve the same citation identity as inline retrieval on Open WebUI upgrades.
+                if metadata.get('citation_key'):
+                    chunk.update(
+                        passage_metadata(
+                            metadata['knowledge_id'], metadata['file_id'], metadata['source_file_name'], metadata
+                        )
+                    )
                 if idx < len(distances):
                     chunk['distance'] = distances[idx]
                 chunks.append(chunk)
 
-        return JSONCodec.dumps(chunks[:count], ensure_ascii=False)
+        return JSONCodec.dumps(chunks if expand_timecodes else chunks[:count], ensure_ascii=False)
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'query_chat_files error: {e}')
         return JSONCodec.dumps({'error': str(e)})
@@ -3244,11 +3304,62 @@ async def grep_knowledge_files(
         if not files_to_search:
             return JSONCodec.dumps({'error': 'No accessible files found'})
 
-        return await asyncio.to_thread(_grep_file_models, files_to_search, pattern, case_insensitive, count_only)
+        from open_webui.retrieval.relrag_obo import get_relrag_file_view
 
+        ready = []
+        for file in files_to_search:
+            # The viewer can read an extraction before indexing. Search must wait for the current index.
+            if _is_relrag_tool_file(file):
+                try:
+                    state = await get_relrag_file_view(file.id, UserModel(**__user__), 'status')
+                except Exception as exc:
+                    raise KnowledgeSearchUnavailable() from exc
+                if not state or state.get('status') != 'ready':
+                    continue
+            await _get_knowledge_tool_file_content(file, __user__)
+            ready.append(file)
+
+        return await asyncio.to_thread(_grep_file_models, ready, pattern, case_insensitive, count_only)
+
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'grep_knowledge_files error: {e}')
         return JSONCodec.dumps({'error': str(e)})
+
+
+async def _attach_relrag_passages(result, file, user, selected, start, end):
+    # Port on Open WebUI upgrades. File-reading tools otherwise assign a single
+    # citation to an entire page of text even if it spans several source rows.
+    from open_webui.retrieval.relrag_obo import get_relrag_file_view
+
+    if relrag_chat.is_private(file):
+        result['knowledge_id'] = relrag_chat.scope(file)
+        result['relrag_passages'] = await relrag_chat.passages(file, UserModel(**user), start, end)
+        return
+    if not _is_relrag_tool_file(file):
+        return
+    ids = [item['id'] for item in selected or [] if item.get('type') == 'collection' and item.get('id')]
+    if not ids and result.get('knowledge_id'):
+        ids = [result['knowledge_id']]
+    result['relrag_passages'] = []
+    for kb_id in ids:
+        try:
+            payload = await get_relrag_file_view(
+                file.id, UserModel(**user), 'passages', window={'start': start, 'end': end, 'knowledge_id': kb_id}
+            )
+        except Exception as exc:
+            raise KnowledgeSearchUnavailable() from exc
+        if payload and payload.get('passages'):
+            result['knowledge_id'] = kb_id
+            try:
+                result['relrag_passages'] = [
+                    {**part, **passage_metadata(kb_id, file.id, result['filename'], part)}
+                    for part in payload['passages']
+                ]
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise KnowledgeSearchUnavailable() from exc
+            return
 
 
 def _fit_json_budget(low: int, high: int, limit: int, render: Callable[[int], str]) -> str:
@@ -3273,10 +3384,15 @@ async def _view_file_content(
     start_line: int | None,
     end_line: int | None,
     knowledge_info: dict | None = None,
+    content: str | None = None,
 ) -> str:
-    content = file.data.get('content', '') if file.data else ''
     # Budget serialized JSON against tools.output_max_chars so middleware never truncates it.
     output_max_chars = await Config.get('tools.output_max_chars')
+    if content is None:
+        content = file.data.get('content', '') if file.data else ''
+    elif output_max_chars:
+        # Reserve space for RelRAG passage metadata in the serialized result.
+        output_max_chars = max(1, output_max_chars // 2)
     base_result = {
         'id': file.id,
         'filename': file.filename,
@@ -3375,6 +3491,47 @@ async def _view_file_content(
     return _fit_json_budget(0, char_limit - 1, output_max_chars, render_chars)
 
 
+async def _readable_knowledge_scope(file, files, model_knowledge, user):
+    # Citations name the knowledge base a file was read from, when the user can read one holding it.
+    from open_webui.models.access_grants import AccessGrants
+    from open_webui.models.knowledge import Knowledges
+
+    private = relrag_chat.is_private(file)
+    selected = [item for item in [*(files or []), *(model_knowledge or [])] if isinstance(item, dict)]
+    # Keep RelRAG view tools scoped to the selected Knowledge on upstream upgrades.
+    # A directly attached file remains readable after its own ACL check above.
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
+
+    selected_ids = set()
+    if RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID:
+        selected_ids = {item['id'] for item in selected if item.get('type') == 'collection' and item.get('id')}
+    direct = [item for item in selected if item.get('type') == 'file' and item.get('id') == file.id]
+    bound_ids = {item['knowledge_id'] for item in direct if item.get('knowledge_id')}
+    knowledge_info = None
+    knowledges = [] if private else await Knowledges.get_knowledges_by_file_id(file.id)
+    for knowledge_base in knowledges:
+        if bound_ids and knowledge_base.id not in bound_ids:
+            continue
+        if selected_ids and knowledge_base.id not in selected_ids and not direct:
+            continue
+        if (
+            user.get('role') == 'admin'
+            or knowledge_base.user_id == user.get('id')
+            or await AccessGrants.has_access(
+                user_id=user.get('id'),
+                resource_type='knowledge',
+                resource_id=knowledge_base.id,
+                permission='read',
+            )
+        ):
+            knowledge_info = {'id': knowledge_base.id, 'name': knowledge_base.name}
+            break
+
+    if not knowledge_info and (bound_ids or (selected_ids and not direct)):
+        raise PermissionError('Access denied')
+    return knowledge_info
+
+
 async def view_file(
     file_id: str,
     offset: int = 0,
@@ -3384,6 +3541,7 @@ async def view_file(
     end_line: Optional[int] = None,
     __request__: Request = None,
     __user__: dict = None,
+    __files__: list[dict] | None = None,
     __model_knowledge__: Optional[list[dict]] = None,
 ) -> str:
     """
@@ -3429,28 +3587,39 @@ async def view_file(
         if not await _has_read_access_to_file(file, __user__, __model_knowledge__):
             return JSONCodec.dumps({'error': 'File not found'})
 
-        # Citations name the knowledge base a file was read from, when the user can read one holding it.
-        from open_webui.models.access_grants import AccessGrants
-        from open_webui.models.knowledge import Knowledges
+        try:
+            knowledge_info = await _readable_knowledge_scope(file, __files__, __model_knowledge__, __user__)
+        except PermissionError:
+            return JSONCodec.dumps({'error': 'Access denied'})
+        private = relrag_chat.is_private(file)
 
-        knowledge_info = None
-        for knowledge_base in await Knowledges.get_knowledges_by_file_id(file.id):
-            if (
-                __user__.get('role') == 'admin'
-                or knowledge_base.user_id == __user__.get('id')
-                or await AccessGrants.has_access(
-                    user_id=__user__.get('id'),
-                    resource_type='knowledge',
-                    resource_id=knowledge_base.id,
-                    permission='read',
-                )
-            ):
-                knowledge_info = {'id': knowledge_base.id, 'name': knowledge_base.name}
-                break
-
-        return await _view_file_content(
-            file, offset, max_chars, line_numbers, start_line, end_line, knowledge_info=knowledge_info
+        managed = private or _is_relrag_tool_file(file)
+        content = await _get_knowledge_tool_file_content(file, __user__) if managed else None
+        serialized = await _view_file_content(
+            file, offset, max_chars, line_numbers, start_line, end_line, knowledge_info=knowledge_info, content=content
         )
+        if not managed:
+            return serialized
+
+        # Use only the window that survived JSON budgeting. Strip the line labels
+        # inserted by the tool before translating the interval to RelRAG offsets.
+        result = JSONCodec.loads(serialized)
+        if start_line is not None or end_line is not None:
+            start_index = max(1, int(start_line or 1)) - 1
+            offset = sum(len(line) + 1 for line in content.split('\n')[:start_index])
+            length = len(re.sub(r'^\d+: ', '', result['content'], flags=re.MULTILINE))
+        else:
+            length = result.get('returned_chars', len(content))
+        await _attach_relrag_passages(result, file, __user__, [], offset, offset + length)
+        passages = result.pop('relrag_passages', [])
+
+        def render(count):
+            return JSONCodec.dumps({**result, 'relrag_passages': passages[:count]}, ensure_ascii=False)
+
+        limit = await Config.get('tools.output_max_chars')
+        return _fit_json_budget(0, len(passages), limit, render) if limit else render(len(passages))
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'view_file error: {e}')
         return JSONCodec.dumps({'error': str(e)})
@@ -3509,9 +3678,13 @@ async def display_file(
             'content_type': file_meta.get('content_type') or 'application/octet-stream',
             'mime_type': file_meta.get('content_type') or 'application/octet-stream',
         }
+        if file_meta.get('document_references'):
+            result['bibliography'] = True
         if page:
             result['page'] = page
         return JSONCodec.dumps(result, ensure_ascii=False)
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'display_file error: {e}')
         return JSONCodec.dumps({'error': str(e), 'exists': False})
@@ -3704,7 +3877,7 @@ async def query_knowledge_files(
         from open_webui.models.files import Files
         from open_webui.models.knowledge import Knowledges
         from open_webui.models.notes import Notes
-        from open_webui.retrieval.external import retrieve_external_knowledge
+        from open_webui.retrieval.external import resolve_relrag_file_knowledge, retrieve_external_knowledge
         from open_webui.retrieval.utils import query_collection
 
         user_id = __user__.get('id')
@@ -3712,12 +3885,11 @@ async def query_knowledge_files(
         user_group_ids = [group.id for group in await Groups.get_groups_by_member_id(user_id, include_inherited=True)]
 
         embedding_function = getattr(__request__.app.state, 'EMBEDDING_FUNCTION', None)
-        if not embedding_function:
-            return JSONCodec.dumps({'error': 'Embedding function not configured'})
         user_model = UserModel(**__user__)
 
         collection_names = []
         external_knowledges = []
+        private_files = []
         note_results = []  # Notes aren't vectorized, handle separately
 
         # If model has attached knowledge, use those
@@ -3741,15 +3913,25 @@ async def query_knowledge_files(
                         )
                     ):
                         if (knowledge.meta or {}).get('source') == 'external':
-                            external_knowledges.append(knowledge)
+                            external_knowledges.append((knowledge, None))
                         else:
                             collection_names.append(item_id)
 
                 elif item_type == 'file':
-                    # Individual file - use file-{id} as collection name
                     file = await Files.get_file_by_id(item_id)
-                    if file:
+                    if not file:
+                        continue
+                    if relrag_chat.is_private(file):
+                        if file.user_id == user_id:
+                            private_files.append(file)
+                        continue
+                    # Keep on Open WebUI upgrades. A model attachment grants
+                    # one document, never an unrestricted search of its KB.
+                    managed, knowledge = await resolve_relrag_file_knowledge(item, file, user_model)
+                    if not managed:
                         collection_names.append(f'file-{item_id}')
+                    elif knowledge:
+                        external_knowledges.append((knowledge, file.id))
 
                 elif item_type == 'note':
                     # Note - always return full content as context
@@ -3781,7 +3963,7 @@ async def query_knowledge_files(
                     )
                 ):
                     if (knowledge.meta or {}).get('source') == 'external':
-                        external_knowledges.append(knowledge)
+                        external_knowledges.append((knowledge, None))
                     else:
                         collection_names.append(knowledge_id)
         else:
@@ -3798,7 +3980,7 @@ async def query_knowledge_files(
             )
             for knowledge_base in result.items:
                 if (knowledge_base.meta or {}).get('source') == 'external':
-                    external_knowledges.append(knowledge_base)
+                    external_knowledges.append((knowledge_base, None))
                 else:
                     collection_names.append(knowledge_base.id)
 
@@ -3807,8 +3989,16 @@ async def query_knowledge_files(
         # Add note results first
         chunks.extend(note_results)
 
+        for file in private_files:
+            result = await relrag_chat.retrieve(file, user_model, query, count)
+            for doc, metadata, distance in zip(result['documents'][0], result['metadatas'][0], result['distances'][0]):
+                chunks.append({**metadata, 'content': doc, 'distance': distance})
+
         # Query vector collections if any
         if collection_names:
+            if not embedding_function:
+                return JSONCodec.dumps({'error': 'Embedding function not configured'})
+
             query_results = await query_collection(
                 __request__,
                 collection_names=collection_names,
@@ -3847,13 +4037,18 @@ async def query_knowledge_files(
                         chunk_info['distance'] = distances[idx]
                     chunks.append(chunk_info)
 
-        for knowledge in external_knowledges:
+        # Keep on Open WebUI upgrades. Each file has independent ranks, so the
+        # first attachment must not consume the entire limit before the next.
+        batches = [chunks] if chunks else []
+        for knowledge, file_id in external_knowledges:
+            batch = []
             query_results = await retrieve_external_knowledge(
                 __request__,
                 knowledge,
                 queries=[query],
                 count=count,
                 user=user_model,
+                **({'file_id': file_id} if file_id is not None else {}),
             )
             documents = query_results.get('documents', [[]])[0]
             metadatas = query_results.get('metadatas', [[]])[0]
@@ -3865,17 +4060,32 @@ async def query_knowledge_files(
                     **filter_source_metadata(metadata),
                     'content': doc,
                     'source': metadata.get('source', metadata.get('name', knowledge.name)),
+                    # Keep the same RelRAG passage identity in tool and attachment citations.
+                    **(
+                        passage_metadata(knowledge.id, metadata['file_id'], metadata['source_file_name'], metadata)
+                        if metadata.get('citation_key')
+                        else {}
+                    ),
                     'type': 'external',
                     'knowledge_id': knowledge.id,
                 }
                 if idx < len(distances):
                     chunk_info['distance'] = distances[idx]
-                chunks.append(chunk_info)
+                batch.append(chunk_info)
+            if batch:
+                batches.append(batch)
 
-        # Limit to requested count
+        if len(batches) > 1 and any(hit.get('citation_key') for batch in batches for hit in batch):
+            from itertools import zip_longest
+
+            chunks = [hit for row in zip_longest(*batches) for hit in row if hit is not None]
+        else:
+            chunks = [hit for batch in batches for hit in batch]
         chunks = chunks[:count]
 
         return JSONCodec.dumps(chunks, ensure_ascii=False)
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.exception(f'query_knowledge_files error: {e}')
         return JSONCodec.dumps({'error': str(e)})

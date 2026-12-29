@@ -382,6 +382,8 @@ async def recall_memories(
     if not query:
         return ''
 
+    from open_webui.retrieval.external import KnowledgeSearchUnavailable
+
     memories = (
         await Memories.get_chat_memories(user.id, folder.id if folder else None, folder_only=is_folder_only(folder))
         or []
@@ -395,6 +397,9 @@ async def recall_memories(
         results = await query_memory(
             request, QueryMemoryForm(content=query, k=16, folder_id=folder.id if folder else None), user
         )
+    except KnowledgeSearchUnavailable:
+        # Keep on upgrade. Unavailable private search must not silently become lexical recall.
+        raise
     except Exception as e:
         log.debug(e)
 

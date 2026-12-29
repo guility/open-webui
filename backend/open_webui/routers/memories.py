@@ -11,6 +11,8 @@ from open_webui.internal.db import get_async_session
 from open_webui.models.config import Config
 from open_webui.models.memories import Memories, MemoryModel, MemoryUserResponse
 from open_webui.models.users import UserModel, Users
+from open_webui.retrieval import relrag_memories, relrag_private, relrag_reindex_jobs
+from open_webui.retrieval.external import KnowledgeSearchUnavailable
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.retrieval.vector.main import SearchResult
 from open_webui.routers.folders import check_folder_read_access
@@ -36,7 +38,7 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def check_memories_permission(user):
+async def check_memories_permission(user, *, write=False, request=None):
     config = await Config.get_many('memories.enable', 'user.permissions')
     if not config.get('memories.enable'):
         raise HTTPException(
@@ -49,6 +51,9 @@ async def check_memories_permission(user):
             status_code=status.HTTP_403_FORBIDDEN,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
+
+    if write and await relrag_private.enabled(request):
+        relrag_private.private_subject(user)
 
 
 # Get Memories
@@ -132,6 +137,14 @@ def _memory_metadata(memory: MemoryModel) -> dict:
     }
 
 
+# Keep on upgrade. Memory storage is independent of the default for new knowledge bases.
+# Open WebUI still owns the SQL records, the embedding model and the permission checks.
+async def _embed(request, text, *, prefix, user):
+    if await relrag_private.enabled(request):
+        return await relrag_memories.embed(request, text, prefix=prefix, user=user)
+    return await request.app.state.EMBEDDING_FUNCTION(text, prefix=prefix, user=user)
+
+
 async def reindex_memory_vectors_for_user(
     request: Request,
     user_id: str,
@@ -139,23 +152,70 @@ async def reindex_memory_vectors_for_user(
     user=None,
 ) -> int:
     collection_name = f'user-memory-{user_id}'
-    try:
-        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name)
-    except Exception as e:
-        log.debug(e)
-
     memories = memories if memories is not None else await Memories.get_memories_by_user_id(user_id)
-    memories = memories or []
+    private = await relrag_private.enabled(request)
+    if private:
+        if memories is None:
+            raise HTTPException(503, 'Could not read the memories to reindex.')
+        if user is None or user.id != user_id or any(memory.user_id != user_id for memory in memories):
+            raise HTTPException(403, 'Invalid memory owner.')
+        folder_memories = [m for m in memories if m.folder_id]
+        memories = [m for m in memories if not m.folder_id]
+        try:
+            relrag_private.private_subject(user)
+        except HTTPException as exc:
+            # An empty unlinked account has no addressable private index.
+            if exc.status_code == 403 and not memories:
+                return await _reindex_folder_vectors(request, user_id, user, folder_memories)
+            raise
+        if not memories:
+            await relrag_memories.write_vectors(user, [], replace_all=True)
+            return await _reindex_folder_vectors(request, user_id, user, folder_memories)
+    else:
+        try:
+            await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name)
+        except Exception as e:
+            log.debug(e)
     if not memories:
         return 0
 
     # One list call so batching and the concurrency limit apply.
-    vectors = await request.app.state.EMBEDDING_FUNCTION(
+    vectors = await _embed(
+        request,
         [memory_vector_text(memory.content, memory.path) for memory in memories],
         prefix=await Config.get('rag.embedding_content_prefix'),
         user=user,
     )
 
+    if private:
+        items = [{'id': m.id, 'vector': v} for m, v in zip(memories, vectors, strict=True)]
+        await relrag_memories.write_vectors(user, items, replace_all=True)
+        return len(memories) + await _reindex_folder_vectors(request, user_id, user, folder_memories)
+
+    return await _save_native_vectors(collection_name, memories, vectors)
+
+
+async def _reindex_folder_vectors(request, user_id, user, memories=None):
+    if memories is None:
+        rows = await Memories.get_memories_by_user_id(user_id)
+        if rows is None:
+            raise HTTPException(503, 'Could not read the memories to reindex.')
+        memories = [m for m in rows if m.folder_id]
+    if not memories:
+        return 0
+    vectors = await _embed(
+        request,
+        [memory_vector_text(m.content, m.path) for m in memories],
+        prefix=await Config.get('rag.embedding_content_prefix'),
+        user=user,
+    )
+    collection_name = f'user-memory-{user_id}'
+    if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
+        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
+    return await _save_native_vectors(collection_name, memories, vectors)
+
+
+async def _save_native_vectors(collection_name, memories, vectors):
     await ASYNC_VECTOR_DB_CLIENT.upsert(
         collection_name=collection_name,
         items=[
@@ -189,17 +249,36 @@ async def get_writable_memory(memory_id: str, user) -> MemoryModel | None:
     return memory if can_write else None
 
 
-async def upsert_memory_vectors_or_reindex(request: Request, user, memory_user_id: str, items: list[dict]) -> None:
-    """Save vectors for memories added by memory_user_id. Folder memories stay in their author's collection."""
+async def upsert_memory_vectors_or_reindex(
+    request: Request, user, memory_user_id: str, items: list[dict], *, folder_id=None, delete_ids=()
+) -> None:
+    # RelRAG grants access only to the caller's own memories. Folder memories are
+    # shared, so keep their native folder ACL and never issue an OBO for a co-author.
+    if not folder_id and await relrag_private.enabled(request):
+        if memory_user_id != user.id:
+            raise HTTPException(403, 'Invalid memory owner.')
+        try:
+            await relrag_memories.write_vectors(user, items, delete_ids=delete_ids)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            await reindex_memory_vectors_for_user(request, user.id, user=user)
+        return
     try:
-        await ASYNC_VECTOR_DB_CLIENT.upsert(collection_name=f'user-memory-{memory_user_id}', items=items)
+        if items:
+            await ASYNC_VECTOR_DB_CLIENT.upsert(collection_name=f'user-memory-{memory_user_id}', items=items)
     except Exception as e:
         message = str(e).lower()
         if 'dimension' not in message or 'embedding' not in message:
             raise
 
         log.warning('Memory vector dimension mismatch for user %s; reindexing memory vectors.', memory_user_id)
-        await reindex_memory_vectors_for_user(request, memory_user_id, user=user)
+        if folder_id and await relrag_private.enabled(request):
+            await _reindex_folder_vectors(request, memory_user_id, user)
+        else:
+            await reindex_memory_vectors_for_user(request, memory_user_id, user=user)
+    if delete_ids:
+        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{memory_user_id}', ids=delete_ids)
 
 
 @router.post('/add', response_model=MemoryModel | None)
@@ -214,7 +293,7 @@ async def add_memory(
     own short-lived sessions so a connection is not held during the external
     embedding API call (``EMBEDDING_FUNCTION``), which can take 1-5+ seconds.
     """
-    await check_memories_permission(user)
+    await check_memories_permission(user, write=True, request=request)
 
     content = clean_memory_content(form_data.content)
     path = clean_memory_path(form_data.path)
@@ -236,7 +315,8 @@ async def add_memory(
         folder_id=folder_id,
     )
 
-    vector = await request.app.state.EMBEDDING_FUNCTION(
+    vector = await _embed(
+        request,
         memory_vector_text(memory.content, memory.path),
         prefix=await Config.get('rag.embedding_content_prefix'),
         user=user,
@@ -254,6 +334,7 @@ async def add_memory(
                 'metadata': _memory_metadata(memory),
             }
         ],
+        folder_id=memory.folder_id,
     )
 
     await publish_event(
@@ -272,7 +353,7 @@ async def apply_memory_updates(
     user: UserModel,
     metadata: dict | None = None,
 ) -> list[dict]:
-    await check_memories_permission(user)
+    await check_memories_permission(user, write=True, request=request)
 
     operations = validate_memory_operations(form_data)
     metadata = metadata if metadata is not None else (getattr(request.state, 'metadata', {}) or {})
@@ -310,12 +391,13 @@ async def apply_memory_updates(
         if isinstance(memory, MemoryModel):
             result = {**result, 'memory': memory.model_dump(exclude={'meta'})}
             if result.get('status') in {'created', 'updated'}:
-                vector = await request.app.state.EMBEDDING_FUNCTION(
+                vector = await _embed(
+                    request,
                     memory_vector_text(memory.content, memory.path),
                     prefix=content_prefix,
                     user=user,
                 )
-                upsert_items.setdefault(memory.user_id, []).append(
+                upsert_items.setdefault((memory.user_id, memory.folder_id), []).append(
                     {
                         'id': memory.id,
                         'text': memory_vector_text(memory.content, memory.path),
@@ -324,14 +406,19 @@ async def apply_memory_updates(
                     }
                 )
         if result.get('status') == 'deleted' and result.get('id'):
-            delete_ids.setdefault(result['user_id'], []).append(result['id'])
+            delete_ids.setdefault((result['user_id'], result.get('folder_id')), []).append(result['id'])
         response.append(result)
 
-    for memory_user_id, items in upsert_items.items():
-        await upsert_memory_vectors_or_reindex(request, user, memory_user_id, items)
-
-    for memory_user_id, ids in delete_ids.items():
-        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{memory_user_id}', ids=ids)
+    for key in upsert_items.keys() | delete_ids.keys():
+        memory_user_id, folder_id = key
+        await upsert_memory_vectors_or_reindex(
+            request,
+            user,
+            memory_user_id,
+            upsert_items.get(key, []),
+            folder_id=folder_id,
+            delete_ids=delete_ids.get(key, []),
+        )
 
     for result in response:
         status_value = result.get('status')
@@ -381,6 +468,49 @@ class QueryMemoryForm(BaseModel):
     folder_id: str | None = None
 
 
+async def _private_matches(request, user, query, limit):
+    try:
+        relrag_private.private_subject(user)
+        vector = await _embed(request, query, prefix=await Config.get('rag.embedding_query_prefix'), user=user)
+        try:
+            scores = await relrag_memories.search_vectors(user, vector, limit)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            await reindex_memory_vectors_for_user(request, user.id, user=user)
+            scores = await relrag_memories.search_vectors(user, vector, limit)
+    except HTTPException as exc:
+        # Chat middleware propagates this exception instead of treating an outage as zero hits.
+        raise KnowledgeSearchUnavailable(exc.status_code, exc.detail) from exc
+    return await _current_matches(user, scores)
+
+
+async def _current_matches(user, scores, indexed_text=None):
+    # A row may have changed or been deleted while the vector request was in flight.
+    # Do not trust the index for ownership, text, labels, or memory paths.
+    rows = await Memories.get_memories_by_user_id(user.id)
+    if rows is None:
+        raise KnowledgeSearchUnavailable(503, 'Could not read the saved memories.')
+    owned = {m.id: m for m in rows if m.user_id == user.id and not m.folder_id}
+    threshold = await Config.get('rag.relevance_threshold', 0.0) or 0.0
+    return [
+        (owned[mid], score)
+        for mid, score in scores.items()
+        if mid in owned
+        and (threshold <= 0 or score >= threshold)
+        and (indexed_text is None or indexed_text.get(mid) == memory_vector_text(owned[mid].content, owned[mid].path))
+    ]
+
+
+def _memory_results(matches):
+    return SearchResult(
+        ids=[[m.id for m, _ in matches]],
+        documents=[[memory_vector_text(m.content, m.path) for m, _ in matches]],
+        metadatas=[[_memory_metadata(m) for m, _ in matches]],
+        distances=[[score for _, score in matches]],
+    )
+
+
 @router.post('/query')
 async def query_memory(
     request: Request,
@@ -396,12 +526,28 @@ async def query_memory(
         if not folder:
             raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
 
-    memories = await Memories.get_chat_memories(user.id, folder.id if folder else None)
+    private = await relrag_private.enabled(request)
+    if folder:
+        memories = await Memories.get_chat_memories(user.id, folder.id, folder_only=is_folder_only(folder))
+    else:
+        memories = await Memories.get_memories_by_user_id(user.id)
+        if memories is not None:
+            memories = [m for m in memories if not m.folder_id and m.user_id == user.id]
+    if memories is None and await relrag_private.guard_local_memory(request):
+        raise KnowledgeSearchUnavailable(503, 'Could not read the saved memories.')
     if not memories:
         raise HTTPException(status_code=404, detail='No memories found for user')
     visible_ids = {memory.id for memory in memories}
     # Folder memories are in the collections of whoever added them.
     sources = {(memory.user_id, memory.folder_id) for memory in memories}
+
+    personal = []
+    if private:
+        if any(not m.folder_id for m in memories):
+            personal = await _private_matches(request, user, form_data.content, form_data.k)
+        sources = {(owner, fid) for owner, fid in sources if fid}
+        if not sources:
+            return _memory_results(personal)
 
     vector = await request.app.state.EMBEDDING_FUNCTION(
         form_data.content, prefix=await Config.get('rag.embedding_query_prefix'), user=user
@@ -422,7 +568,19 @@ async def query_memory(
 
     # Apply the RAG relevance threshold; top-K results can include unrelated memories.
     relevance_threshold = await Config.get('rag.relevance_threshold', 0.0)
-    matches = {}
+    matches = {m.id: (memory_vector_text(m.content, m.path), _memory_metadata(m), score) for m, score in personal}
+    if not private and await relrag_private.guard_local_memory(request):
+        # Never expose stale or deleted text after switching back from RelRAG.
+        rows = (
+            await Memories.get_chat_memories(user.id, folder.id, folder_only=is_folder_only(folder))
+            if folder
+            else (await Memories.get_memories_by_user_id(user.id))
+        )
+        if rows is None:
+            raise KnowledgeSearchUnavailable(503, 'Could not read the saved memories.')
+        current = {m.id: m for m in rows if m.id in visible_ids and (m.folder_id or m.user_id == user.id)}
+    else:
+        current = None
     for result in results:
         if isinstance(result, Exception):
             log.error(f'Memory search failed: {result}')
@@ -433,6 +591,11 @@ async def query_memory(
             result.ids[0], result.documents[0], result.metadatas[0], result.distances[0]
         ):
             if id in visible_ids and (relevance_threshold <= 0.0 or score >= relevance_threshold):
+                if current is not None:
+                    memory = current.get(id)
+                    if not memory or memory_vector_text(memory.content, memory.path) != document:
+                        continue
+                    metadata = _memory_metadata(memory)
                 matches[id] = (document, metadata, score)
 
     ranked = sorted(matches.items(), key=lambda match: match[1][2], reverse=True)
@@ -453,6 +616,29 @@ async def search_memories(
     await check_memories_permission(user)
 
     memories = await get_request_chat_memories(request, user)
+
+    # Keep explicit ID and path browsing available without embeddings. With a text
+    # query, restrict the ranked candidates using the same SQL path/type rules.
+    if (form_data.query or '').strip() and not form_data.memory_id and await relrag_private.enabled(request):
+        limit = max(1, min(form_data.limit or 20, 100))
+        fetch = 100 if form_data.path or form_data.type != 'all' else limit
+        folder = await get_memory_folder(user, getattr(request.state, 'metadata', None))
+        if folder:
+            result = await query_memory(
+                request, QueryMemoryForm(content=form_data.query, k=fetch, folder_id=folder.id), user
+            )
+            visible = {m.id: m for m in memories}
+            matches = [
+                (visible[mid], score) for mid, score in zip(result.ids[0], result.distances[0]) if mid in visible
+            ]
+        else:
+            matches = await _private_matches(request, user, form_data.query, fetch)
+        allowed = search_memory_rows(
+            [m for m, _ in matches], path=form_data.path, memory_type=form_data.type, limit=fetch
+        )
+        ids = {m.id for m in allowed}
+        return [m for m, _ in matches if m.id in ids][:limit]
+
     return search_memory_rows(
         memories,
         query=form_data.query,
@@ -505,6 +691,8 @@ async def read_memory_path(
 async def reindex_memory_vectors(request: Request, user, progress=None) -> dict:
     """Rebuild every user's memory vectors; progress(done, total, failed) counts memories."""
     memories = await Memories.get_memories()
+    if await relrag_private.enabled(request) and memories is None:
+        raise HTTPException(503, 'Could not read the memories to reindex.')
     memories = memories or []
     memories_by_user_id = {}
     for memory in memories:
@@ -525,6 +713,8 @@ async def reindex_memory_vectors(request: Request, user, progress=None) -> dict:
                 user=memory_user,
             )
         except Exception as e:
+            if await relrag_private.enabled(request):
+                raise
             log.error(f'Error reindexing memories for user {memory_user.id}: {e}')
             failed += len(user_memories)
         if progress and user_memories:
@@ -542,7 +732,7 @@ async def reindex_memory_vectors(request: Request, user, progress=None) -> dict:
 
 
 # Reindex Memory Vector DB
-@router.post('/reindex')
+@router.post('/reindex', dependencies=[Depends(relrag_reindex_jobs.reserve_inline)])
 async def reindex_memories_from_vector_db(
     request: Request,
     user=Depends(get_admin_user),
@@ -586,14 +776,17 @@ async def delete_memory_by_user_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    await check_memories_permission(user)
+    await check_memories_permission(user, write=True, request=request)
 
-    memory_ids = [memory.id for memory in await Memories.get_chat_memories(user.id, None, db=db)]
+    if not await relrag_private.enabled(request):
+        memory_ids = [memory.id for memory in await Memories.get_chat_memories(user.id, None, db=db)]
     result = await Memories.delete_memories_by_user_id(user.id, db=db)
 
     if result:
+        if await relrag_private.enabled(request):
+            await relrag_memories.write_vectors(user, [], replace_all=True)
         # The collection also holds what the user added to folders, which stays.
-        if memory_ids:
+        elif memory_ids:
             try:
                 await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=memory_ids)
             except Exception as e:
@@ -621,7 +814,7 @@ async def update_memory_by_id(
     user=Depends(get_verified_user),
 ):
     # Let DB helpers own short-lived sessions so remote calls and streams do not hold pool connections.
-    await check_memories_permission(user)
+    await check_memories_permission(user, write=True, request=request)
 
     content = clean_memory_content(form_data.content) if form_data.content is not None else None
     path = clean_memory_path(form_data.path)
@@ -643,7 +836,8 @@ async def update_memory_by_id(
         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
 
     if form_data.content is not None or form_data.path is not None:
-        vector = await request.app.state.EMBEDDING_FUNCTION(
+        vector = await _embed(
+            request,
             memory_vector_text(memory.content, memory.path),
             prefix=await Config.get('rag.embedding_content_prefix'),
             user=user,
@@ -661,6 +855,7 @@ async def update_memory_by_id(
                     'metadata': _memory_metadata(memory),
                 }
             ],
+            folder_id=memory.folder_id,
         )
 
     await publish_event(
@@ -683,7 +878,7 @@ async def delete_memory_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    await check_memories_permission(user)
+    await check_memories_permission(user, write=True, request=request)
 
     memory = await get_writable_memory(memory_id, user)
     if memory is None:
@@ -692,7 +887,9 @@ async def delete_memory_by_id(
     result = await Memories.delete_memory_by_id_and_user_id(memory_id, memory.user_id, db=db)
 
     if result:
-        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{memory.user_id}', ids=[memory_id])
+        await upsert_memory_vectors_or_reindex(
+            request, user, memory.user_id, [], folder_id=memory.folder_id, delete_ids=[memory_id]
+        )
         await publish_event(
             request,
             EVENTS.MEMORY_DELETED,

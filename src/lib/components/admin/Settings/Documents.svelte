@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { getAccessToken } from '$lib/stores/session';
-	import { config, socket } from '$lib/stores';
+	import { config } from '$lib/stores';
 	import { getBackendConfig } from '$lib/apis';
 	import { toast } from 'svelte-sonner';
 
@@ -17,17 +17,17 @@
 		getRerankingConfig,
 		updateRerankingConfig,
 		getRAGConfig,
-		updateRAGConfig,
-		getReindexStatus,
-		startReindex,
-		stopReindex
+		updateRAGConfig
 	} from '$lib/apis/retrieval';
 
 	import { deleteAllFiles } from '$lib/apis/files';
 
 	import ResetUploadDirConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import ResetVectorDBConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
-	import ReindexEmbeddingDataConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
+	import KnowledgeStorage from './KnowledgeStorage.svelte';
+	import KnowledgeReindex from './KnowledgeReindex.svelte';
+
+	let knowledgeStorage: KnowledgeStorage;
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
@@ -49,10 +49,7 @@
 
 	let showResetConfirm = false;
 	let showResetUploadDirConfirm = false;
-	let showReindexConfirm = false;
 	let showVectorCollections = false;
-	// The running reindex, as its last progress event reported it.
-	let reindex: { stage: string | null; done: number; total: number; failed: number } | null = null;
 	let showEmbeddingAdvanced = false;
 	let showExternalDocumentLoaderHeadersHint = false;
 
@@ -314,6 +311,7 @@
 	};
 
 	const submitHandler = async () => {
+		if (knowledgeStorage && !(await knowledgeStorage.saveIfChanged())) return;
 		if (
 			RAGConfig.CONTENT_EXTRACTION_ENGINE === 'external' &&
 			RAGConfig.EXTERNAL_DOCUMENT_LOADER_URL === ''
@@ -542,71 +540,6 @@
 		await tick();
 		savedConfig = structuredClone(settings);
 	});
-
-	const reindexStageLabel = (stage: string | null) =>
-		({
-			memories: $i18n.t('memories'),
-			knowledge_metadata: $i18n.t('knowledge search'),
-			knowledge_files: $i18n.t('knowledge files'),
-			unlinked_files: $i18n.t('other files')
-		})[stage ?? ''] ?? '';
-
-	$: reindexProgress = !reindex
-		? ''
-		: !reindex.total
-			? $i18n.t('Reindexing {{stage}}…', { stage: reindexStageLabel(reindex.stage) })
-			: [
-					$i18n.t('Reindexing {{stage}}: {{done}} of {{total}}', {
-						stage: reindexStageLabel(reindex.stage),
-						done: reindex.done,
-						total: reindex.total
-					}),
-					reindex.failed ? $i18n.t('{{count}} failed', { count: reindex.failed }) : ''
-				]
-					.filter(Boolean)
-					.join(' · ');
-
-	onMount(() => {
-		getReindexStatus(getAccessToken())
-			.then((res) => {
-				if (res?.running) reindex ??= { stage: null, done: 0, total: 0, failed: 0 };
-			})
-			.catch(() => {});
-
-		const onReindexProgress = ({
-			status,
-			...progress
-		}: {
-			status: string;
-			stage: string | null;
-			done: number;
-			total: number;
-			failed: number;
-		}) => {
-			if (status === 'running') {
-				reindex = progress;
-				return;
-			}
-
-			reindex = null;
-			if (status === 'done' && progress.failed) {
-				toast.warning(
-					$i18n.t('Reindex finished with {{count}} failures. Check the server logs.', {
-						count: progress.failed
-					})
-				);
-			} else if (status === 'done') {
-				toast.success($i18n.t('Reindex complete'));
-			} else if (status === 'stopped') {
-				toast.info($i18n.t('Reindex stopped. Run it again to rebuild the remaining vectors.'));
-			} else {
-				toast.error($i18n.t('Reindex failed. Check the server logs.'));
-			}
-		};
-
-		$socket?.on('reindex:progress', onReindexProgress);
-		return () => $socket?.off('reindex:progress', onReindexProgress);
-	});
 </script>
 
 <ResetUploadDirConfirmDialog
@@ -639,23 +572,6 @@
 
 <VectorCollectionsModal bind:show={showVectorCollections} />
 
-<ReindexEmbeddingDataConfirmDialog
-	bind:show={showReindexConfirm}
-	title={$i18n.t('Reindex Embedding Data')}
-	message={$i18n.t(
-		'Rebuild memory, knowledge search, and file vectors with the current embedding model. It runs in the background; search may return partial results until it finishes.'
-	)}
-	on:confirm={async () => {
-		const res = await startReindex(getAccessToken()).catch((error) => {
-			toast.error(`${error}`);
-			return null;
-		});
-		if (res) {
-			reindex ??= { stage: null, done: 0, total: 0, failed: 0 };
-		}
-	}}
-/>
-
 <form
 	class="flex h-full flex-col justify-between text-sm"
 	on:submit|preventDefault={() => {
@@ -672,6 +588,8 @@
 
 	{#if RAGConfig}
 		<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
+			<!-- Keep on upgrade. The saved provider controls new bases and migration on reindex. -->
+			<KnowledgeStorage bind:this={knowledgeStorage} topK={RAGConfig.TOP_K} />
 			<AdminSettingSection
 				title={$i18n.t('settings.admin.documents.sections.contentExtraction.title')}
 				first
@@ -2089,32 +2007,11 @@
 						{$i18n.t('Reset')}
 					</button>
 				</AdminSettingRow>
-				<AdminSettingRow
-					let:labelId
-					label={$i18n.t('settings.admin.documents.reindexVectors.label')}
-					description={reindexProgress ||
-						$i18n.t('settings.admin.documents.reindexVectors.description')}
-				>
-					<button
-						id={`${labelId}-control`}
-						class={actionButtonClass}
-						type="button"
-						on:click={async () => {
-							if (!reindex) {
-								showReindexConfirm = true;
-								return;
-							}
-
-							const res = await stopReindex(getAccessToken()).catch((error) => {
-								toast.error(`${error}`);
-								return null;
-							});
-							if (res) reindex = null;
-						}}
-					>
-						{reindex ? $i18n.t('Stop') : $i18n.t('settings.admin.documents.reindex.label')}
-					</button>
-				</AdminSettingRow>
+				<!-- Keep on upgrade. The backend owns reindexing across page reloads. -->
+				<KnowledgeReindex
+					selection={() => knowledgeStorage?.reindexSelection()}
+					buttonClass={actionButtonClass}
+				/>
 			</AdminSettingSection>
 		</div>
 

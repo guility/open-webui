@@ -148,7 +148,7 @@ RUN if [ "$USE_SLIM" = "true" ] && { [ "$USE_CUDA" = "true" ] || [ "$USE_OLLAMA"
 # Git-based tool requirements require the standard image.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    curl jq ca-certificates zstd \
+    curl jq ca-certificates zstd libpango-1.0-0 libpangoft2-1.0-0 fonts-dejavu-core \
     && if [ "$USE_SLIM" != "true" ]; then \
     apt-get install -y --no-install-recommends \
     git build-essential gcc libmariadb-dev ffmpeg libsm6 libxext6; \

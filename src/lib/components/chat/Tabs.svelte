@@ -135,6 +135,7 @@
 	import GitBar from './Tabs/GitBar.svelte';
 	import Preview from './Preview.svelte';
 	import Embeds from './Tabs/Embeds.svelte';
+	import CitationPreview from './Messages/Citations/CitationPreview.svelte';
 	import Database from '$lib/components/icons/Database.svelte';
 	import Knowledge from './Tabs/Knowledge.svelte';
 	import ChatTab from './Tabs/ChatTab.svelte';
@@ -2474,8 +2475,17 @@
 						on:close={() => closeTab(tab.id)}
 					/>
 				{:else if tab.kind === 'source'}
-					{#if tab.embed?.file?.knowledgeId}
+					{@const sourceFile = tab.embed?.file}
+					{#if sourceFile?.knowledgeId}
 						<Knowledge embed={tab.embed} chatId={chatId ?? ''} />
+					{:else if sourceFile?.citation || (sourceFile?.id && !sourceFile.attachedFiles && sourceFile.attachment?.file?.meta?.relrag_chat)}
+						<!-- Keep on upgrade. Route managed files through one viewer, without
+						     starting the second, unanchored download in Embeds. -->
+						<CitationPreview
+							citation={sourceFile.citation}
+							attachment={sourceFile.attachment?.file}
+						/>
+						{#if isDragging}<div class="absolute inset-0 z-10"></div>{/if}
 					{:else}
 						<Embeds embed={tab.embed} overlay={isDragging} />
 					{/if}

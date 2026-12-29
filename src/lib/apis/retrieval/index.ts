@@ -342,7 +342,8 @@ export const processUrl = async (
 	token: string,
 	url: string,
 	collection_name: string | null = null,
-	process: boolean = true
+	process: boolean = true,
+	purpose?: 'chat'
 ) => {
 	let error = null;
 
@@ -360,7 +361,8 @@ export const processUrl = async (
 		},
 		body: JSON.stringify({
 			url,
-			collection_name
+			collection_name,
+			purpose
 		})
 	})
 		.then(async (res) => {

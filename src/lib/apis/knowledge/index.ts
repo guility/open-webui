@@ -210,70 +210,45 @@ export const testExternalKnowledgeConnection = async (token: string, id: string)
 	return res;
 };
 
-export const testExternalKnowledgeRetrieval = async (
+// Keep status codes on upgrade. A denied search, an unavailable gateway and
+// a successful probe with no matching files need different feedback in the UI.
+const externalSourceRequest = async (
 	token: string,
-	id: string,
-	payload: object
+	path: string,
+	payload: object,
+	method: 'POST' | 'PATCH' = 'POST'
 ) => {
-	let error = null;
-
-	const res = await fetch(
-		`${WEBUI_API_BASE_URL}/knowledge/external/connections/${id}/retrieve-test`,
-		{
-			method: 'POST',
-			headers: {
-				Accept: 'application/json',
-				'Content-Type': 'application/json',
-				...(token && { authorization: `Bearer ${token}` })
-			},
-			body: JSON.stringify(payload)
-		}
-	)
-		.then(async (res) => {
-			if (!res.ok) throw await res.json();
-			return res.json();
-		})
-		.catch((err) => {
-			error = err.detail;
-			console.error(err);
-			return null;
-		});
-
-	if (error) {
-		throw error;
-	}
-
-	return res;
-};
-
-export const testExternalKnowledgeSource = async (token: string, payload: object) => {
-	let error = null;
-
-	const res = await fetch(`${WEBUI_API_BASE_URL}/knowledge/external/source/test`, {
-		method: 'POST',
+	const response = await fetch(`${WEBUI_API_BASE_URL}/knowledge/external/${path}`, {
+		method,
 		headers: {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
 			...(token && { authorization: `Bearer ${token}` })
 		},
 		body: JSON.stringify(payload)
-	})
-		.then(async (res) => {
-			if (!res.ok) throw await res.json();
-			return res.json();
-		})
-		.catch((err) => {
-			error = err.detail;
-			console.error(err);
-			return null;
-		});
+	});
+	if (response.ok) return response.json();
 
-	if (error) {
-		throw error;
-	}
-
-	return res;
+	const body = await response.json().catch(() => null);
+	const detail = body?.detail;
+	// FastAPI validation errors can contain the entire submitted credential object.
+	const message = Array.isArray(detail)
+		? detail.map((entry) => entry?.msg).filter((msg) => typeof msg === 'string').join(', ')
+		: typeof detail === 'string' ? detail : '';
+	throw `HTTP ${response.status}${message ? ' — ' + message : ''}`;
 };
+
+export const testExternalKnowledgeRetrieval = (token: string, id: string, payload: object) =>
+	externalSourceRequest(token, `connections/${id}/retrieve-test`, payload);
+
+export const testExternalKnowledgeSource = (token: string, payload: object) =>
+	externalSourceRequest(token, 'source/test', payload);
+
+export const createExternalKnowledgeSource = (token: string, payload: object) =>
+	externalSourceRequest(token, 'source/create', payload);
+
+export const updateExternalKnowledgeSource = (token: string, id: string, payload: object) =>
+	externalSourceRequest(token, `source/${id}`, payload, 'PATCH');
 
 export const listExternalKnowledgeStores = async (token: string, payload: object) => {
 	let error = null;
@@ -286,64 +261,6 @@ export const listExternalKnowledgeStores = async (token: string, payload: object
 			...(token && { authorization: `Bearer ${token}` })
 		},
 		body: JSON.stringify(payload)
-	})
-		.then(async (res) => {
-			if (!res.ok) throw await res.json();
-			return res.json();
-		})
-		.catch((err) => {
-			error = err.detail;
-			console.error(err);
-			return null;
-		});
-
-	if (error) {
-		throw error;
-	}
-
-	return res;
-};
-
-export const createExternalKnowledgeSource = async (token: string, payload: object) => {
-	let error = null;
-
-	const res = await fetch(`${WEBUI_API_BASE_URL}/knowledge/external/source/create`, {
-		method: 'POST',
-		headers: {
-			Accept: 'application/json',
-			'Content-Type': 'application/json',
-			...(token && { authorization: `Bearer ${token}` })
-		},
-		body: JSON.stringify(payload)
-	})
-		.then(async (res) => {
-			if (!res.ok) throw await res.json();
-			return res.json();
-		})
-		.catch((err) => {
-			error = err.detail;
-			console.error(err);
-			return null;
-		});
-
-	if (error) {
-		throw error;
-	}
-
-	return res;
-};
-
-export const updateExternalKnowledgeSource = async (token: string, id: string, payload: object) => {
-	let error = null;
-
-	const res = await fetch(`${WEBUI_API_BASE_URL}/knowledge/external/source/${id}`, {
-		method: 'PATCH',
-		headers: {
-			Accept: 'application/json',
-			'Content-Type': 'application/json',
-			...(token && { authorization: `Bearer ${token}` })
-		},
-		body: JSON.stringify({ ...payload, access_grants: undefined })
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();
@@ -876,6 +793,25 @@ export const updateFileFromKnowledgeById = async (token: string, id: string, fil
 	return res;
 };
 
+export const getKnowledgeFileDependencyCount = async (
+	token: string,
+	id: string,
+	fileId: string
+): Promise<number> => {
+	const res = await fetch(
+		`${WEBUI_API_BASE_URL}/knowledge/${encodeURIComponent(id)}/file/${encodeURIComponent(fileId)}/dependencies`,
+		{
+			headers: { ...(token && { Authorization: `Bearer ${token}` }), Accept: 'application/json' },
+			cache: 'no-store',
+			signal: AbortSignal.timeout(10000)
+		}
+	);
+	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+	const { count } = await res.json();
+	if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid dependency count');
+	return count;
+};
+
 export const removeFileFromKnowledgeById = async (token: string, id: string, fileId: string) => {
 	let error = null;
 
@@ -1220,4 +1156,28 @@ export const moveFileInKnowledge = async (
 	}
 
 	return res;
+};
+
+export const reindexKnowledgeFiles = async (
+	token: string,
+	provider: 'openwebui' | 'relrag',
+	connectionId: string | null
+) => {
+	// Keep the confirmed destination as a precondition. The server owns the actual choice.
+	const params = new URLSearchParams({ report: 'true', expected_provider: provider });
+	if (connectionId) params.set('expected_connection_id', connectionId);
+	const res = await fetch(`${WEBUI_API_BASE_URL}/knowledge/reindex?${params}`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		}
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => null);
+		const detail = typeof body?.detail === 'string' ? ` — ${body.detail}` : '';
+		throw new Error(`HTTP ${res.status}${detail}`);
+	}
+	return res.json();
 };

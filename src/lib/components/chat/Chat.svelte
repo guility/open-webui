@@ -2850,12 +2850,16 @@
 				metadata = {
 					language: $settings?.audio?.stt?.language
 				};
+			} else if (!$temporaryChat && !/^(audio|video|image)\//.test(file.type)) {
+				// Keep on upgrade. Persisted chat documents opt into private RelRAG processing.
+				metadata = { purpose: 'chat' };
 			}
 
 			// Upload file to server
 			console.log('Uploading file to server...');
 			const uploadedFile = await uploadFile(getAccessToken(), file, metadata);
 
+			if (uploadedFile?.meta?.relrag_chat && uploadedFile.error) throw uploadedFile.error;
 			if (!uploadedFile) {
 				throw new Error('Server returned null response for file upload');
 			}
@@ -2898,12 +2902,12 @@
 		}
 
 		// Create file items first
-		const fileItems = urls.map((url) => ({
+		const fileItems: typeof files = urls.map((url) => ({
 			type: 'text',
 			name: url,
 			collection_name: '',
 			status: 'uploading',
-			context: 'full',
+			context: 'full' as string | undefined,
 			url,
 			error: ''
 		}));
@@ -2913,7 +2917,10 @@
 
 		for (const fileItem of fileItems) {
 			try {
-				const res = await processUrl(getAccessToken(), fileItem.url);
+				// Keep file URLs on the same private RelRAG path as uploads on upgrade.
+				const res = await processUrl(
+					getAccessToken(), fileItem.url, null, true, $temporaryChat ? undefined : 'chat'
+				);
 
 				if (res) {
 					const uploadedFile = res.file;
@@ -2939,6 +2946,10 @@
 							res.collection_name ??
 							uploadedFile.meta?.collection_name ??
 							uploadedFile.collection_name;
+						if (uploadedFile.meta?.relrag_chat) {
+							if (uploadedFile.data?.status === 'failed') throw uploadedFile.data.error;
+							if ($settings?.defaultUploadContext !== 'full') fileItem.context = undefined;
+						}
 					} else {
 						fileItem.type = 'text';
 						fileItem.file = {

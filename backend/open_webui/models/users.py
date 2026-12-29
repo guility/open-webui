@@ -122,6 +122,7 @@ class InterfaceSettings(BaseModel):
     chatDirection: Literal['LTR', 'RTL', 'auto'] | None = None
     machineFileDisplay: Literal['sidebar', 'inline'] | None = None
     defaultUploadContext: Literal['full', 'focused'] | None = None
+    documentCitationStyle: Literal['gost', 'apa', 'ieee'] | None = None
     webSearch: Literal['always'] | None = None
     models: list[str] | None = None
     backgroundImageUrl: str | None = None

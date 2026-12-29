@@ -29,6 +29,7 @@
 	import PanzoomContainer from './PanzoomContainer.svelte';
 	import DocxPreview from './DocxPreview.svelte';
 	import PptxPreview from './PptxPreview.svelte';
+	import FileViewer from '$lib/components/workspace/Knowledge/KnowledgeBase/FileViewer.svelte';
 	import Reset from '../icons/Reset.svelte';
 
 	export let item: any;
@@ -211,6 +212,13 @@
 				item.file = file || {};
 			}
 
+			// Preserve on upgrade. Private chat files have no SQL body. The same viewer
+			// as citations loads the original and extracted text without expanding the message.
+			if (file?.meta?.relrag_chat) {
+				loading = false;
+				return;
+			}
+
 			// Load Excel content if it's an Excel file
 			if (isExcel) {
 				await loadExcelContent();
@@ -340,7 +348,13 @@
 		</div>
 
 		<div class="max-h-[75vh] overflow-auto">
-			{#if !loading}
+			{#if !loading && item?.type === 'file' && item?.file?.meta?.relrag_chat}
+				<div class="h-[70vh] w-full min-w-0 overflow-hidden">
+					{#key item.id}
+						<FileViewer file={item.file} writeAccess={false} />
+					{/key}
+				</div>
+			{:else if !loading}
 				{#if item?.type === 'collection'}
 					<div>
 						{#each item?.files as file}

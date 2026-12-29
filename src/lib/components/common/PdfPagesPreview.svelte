@@ -19,6 +19,7 @@
 	export let selectedComment: FileComment | null = null;
 	export let sourceComments: FileComment[] | null = null;
 	export let highlightQuotes: TextQuoteSelector[] | null = null;
+	export let citationRegion: { page: number; box: number[] } | null = null;
 	export let onQuoteHover: ((index: number | null, rect: DOMRect | null) => void) | null = null;
 	export let onAnchors: ((ids: string[]) => void) | null = null;
 
@@ -213,6 +214,7 @@
 				{selectedComment}
 				{sourceComments}
 				{highlightQuotes}
+				{citationRegion}
 				{onQuoteHover}
 				{onAnchors}
 				className="w-full h-full"

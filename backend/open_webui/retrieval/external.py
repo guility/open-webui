@@ -1,15 +1,32 @@
 import asyncio
+import json
 import logging
+import math
 import re
+import statistics
 import time
 from itertools import zip_longest
 from typing import Any, Optional
 from urllib.parse import quote
 
 import aiohttp
+import httpx
+from fastapi import HTTPException
+
+from open_webui import config as webui_config
+from open_webui.config import RELRAG_S3_COLLECTION_ID
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
+from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
-from open_webui.models.knowledge import KnowledgeModel
+from open_webui.models.knowledge import KnowledgeModel, Knowledges
+from open_webui.retrieval.relrag_citations import passage_metadata
+from open_webui.retrieval.relrag_managed import (
+    RelRAGSearchOptions,
+    is_relrag_collection,
+    is_relrag_connection,
+    is_relrag_file,
+)
+from open_webui.retrieval.relrag_obo import decode_relrag_response, relrag_api_headers
 from open_webui.utils.session_pool import get_session
 
 log = logging.getLogger(__name__)
@@ -54,6 +71,8 @@ def _normalize_result(result: dict, mapping: dict, knowledge: KnowledgeModel, di
     if not isinstance(metadata, dict):
         metadata = {'external_metadata': metadata}
 
+    metadata = dict(metadata)
+    metadata.pop('citation_key', None)
     source_name = source or title or metadata.get('source') or metadata.get('name') or knowledge.name
     metadata.update(
         {
@@ -299,6 +318,307 @@ async def _retrieve_pgvector(connection, auth_config, knowledge, query, count, e
         'score_field': 'distance',
     }
     return [_normalize_result(row, mapping, knowledge, distance=row.get('distance')) for row in rows]
+
+
+# Keep this HTTPException subclass on upgrade. Tools propagate it by type and
+# synchronous chat would otherwise convert every upstream error to HTTP 400.
+class KnowledgeSearchUnavailable(HTTPException):
+    def __init__(self, status_code=503, detail=None):
+        messages = {
+            400: 'Сервис поиска отклонил запрос. Проверьте параметры поиска и идентификатор индекса.',
+            401: 'Сервис поиска отклонил авторизацию. Проверьте учётные данные и доступ к индексу.',
+            403: 'Нет доступа к указанному индексу. Проверьте права учётной записи.',
+            404: 'Сервис поиска не нашёл ресурс. Проверьте адрес подключения и идентификатор индекса.',
+            422: 'Сервис поиска не смог обработать запрос. Проверьте формат параметров поиска.',
+            429: 'Превышен лимит запросов к сервису поиска. Повторите запрос позже.',
+            502: 'Получен некорректный ответ от сервиса поиска.',
+            503: 'Поиск по базе знаний временно недоступен. Повторите запрос позже.',
+            504: 'Сервис поиска не ответил вовремя. Повторите запрос позже.',
+        }
+        super().__init__(status_code, detail or messages.get(status_code, 'Ошибка внешнего сервиса поиска.'))
+
+
+def _search_error(exc):
+    # Never pass through gateway bodies, headers or exception URLs. They may contain credentials.
+    from open_webui.retrieval.relrag_obo import MissingRelRAGIdentity
+
+    if isinstance(exc, MissingRelRAGIdentity):
+        return KnowledgeSearchUnavailable(403, 'Для доступа к индексу войдите через настроенный провайдер OIDC.')
+    if isinstance(exc, RuntimeError):
+        return KnowledgeSearchUnavailable(503, 'Сервер не настроен для передачи идентификатора пользователя в RelRAG.')
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return KnowledgeSearchUnavailable(code if 400 <= code < 600 else 502)
+    if isinstance(exc, httpx.TimeoutException):
+        return KnowledgeSearchUnavailable(504)
+    if isinstance(exc, httpx.InvalidURL):
+        return KnowledgeSearchUnavailable(400, 'Проверьте адрес подключения к сервису поиска.')
+    if isinstance(exc, ValueError):
+        return KnowledgeSearchUnavailable(502)
+    return KnowledgeSearchUnavailable()
+
+
+async def _search_response(client, url, payload, headers):
+    try:
+        response = await client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        return decode_relrag_response(response, headers)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        raise _search_error(exc) from None
+
+
+def _scoped_collection(knowledge, provider):
+    external = (knowledge.meta or {}).get('external') or {}
+    source = external.get('source') or {}
+    scoped = is_relrag_collection(knowledge.meta, RELRAG_S3_COLLECTION_ID)
+    if scoped:
+        if provider not in ('relrag', 'litellm') or source.get('type', 'collection') != 'collection':
+            raise KnowledgeSearchUnavailable()
+    elif external.get('managed_storage') == 'relrag_s3' or (
+        provider in ('relrag', 'litellm') and RELRAG_S3_COLLECTION_ID and source.get('name') == RELRAG_S3_COLLECTION_ID
+    ):
+        # A stale binding must never turn a shared index into an unfiltered search.
+        raise KnowledgeSearchUnavailable()
+    return scoped
+
+
+def _normalize_passages(body, provider, knowledge, file_names):
+    direct = provider == 'relrag'
+    results = body.get('results' if direct else 'data') if isinstance(body, dict) else None
+    if not isinstance(results, list) or body.get('error'):
+        raise KnowledgeSearchUnavailable(502)
+
+    normalized = []
+    for result in results:
+        if not isinstance(result, dict):
+            raise KnowledgeSearchUnavailable(502)
+        attributes = result.get('metadata' if direct else 'attributes')
+        if not isinstance(attributes, dict):
+            attributes = {}
+        file_id = attributes.get('external_ref_id')
+        if file_names is not None and (
+            attributes.get('knowledge_id') != knowledge.id or not isinstance(file_id, str) or file_id not in file_names
+        ):
+            continue
+
+        content = result.get('content')
+        if not isinstance(content, str if direct else list):
+            raise KnowledgeSearchUnavailable(502)
+        if not direct:
+            if any(not isinstance(part, dict) or not isinstance(part.get('text'), str) for part in content):
+                raise KnowledgeSearchUnavailable(502)
+            content = '\n'.join(part['text'] for part in content if part['text'])
+        if not content:
+            continue
+        hit = _normalize_result(
+            {
+                'content': content,
+                'title': result.get('document_title' if direct else 'filename'),
+                'document_id': result.get('document_id')
+                if direct
+                else attributes.get('document_id') or result.get('file_id'),
+                'metadata': attributes,
+                'score': result.get('score'),
+            },
+            {},
+            knowledge,
+        )
+        if file_names is not None:
+            passage = {**attributes, **result} if direct else attributes
+            try:
+                hit['metadata'].update(passage_metadata(knowledge.id, file_id, file_names[file_id], passage))
+            except ValueError:
+                raise KnowledgeSearchUnavailable(502) from None
+        normalized.append(hit)
+    return normalized
+
+
+async def _membership_file_names(knowledge, file_id=None) -> dict[str, str]:
+    # Preserve on upgrade. Searching must never write to the shared RelRAG index.
+    if (knowledge.meta.get('external') or {}).get('test_only'):
+        return {}
+    try:
+        if file_id is not None:
+            return await Knowledges.get_membership_file_names(knowledge.id, file_id=file_id)
+        return await Knowledges.get_membership_file_names(knowledge.id)
+    except Exception as exc:
+        raise KnowledgeSearchUnavailable() from exc
+
+
+async def resolve_relrag_file_knowledge(item, file, user) -> tuple[bool, KnowledgeModel | None]:
+    """Keep both native tools and chat retrieval on the same file scope on upgrade.
+
+    Only False permits the legacy local vector lookup. A stale or ambiguous
+    managed attachment must never fall back to the local index or a whole KB.
+    """
+    if not file or not user or file.id != item.get('id'):
+        return True, None
+    parent = item.get('collection')
+    legacy_id = parent.get('id') if isinstance(parent, dict) else None
+    kb_id = item.get('knowledge_id') or legacy_id
+    if legacy_id and legacy_id != kb_id:
+        return True, None
+    managed = (getattr(file, 'meta', None) or {}).get('relrag_managed') is True or is_relrag_file(
+        file, webui_config.S3_BUCKET_NAME
+    )
+    if not managed:
+        return False, None
+    # Resolve membership from Open WebUI, never from the supplied file snapshot.
+    parents = await Knowledges.get_knowledges_by_file_id(file.id)
+    matching = [
+        kb for kb in parents if (not kb_id or kb.id == kb_id) and is_relrag_collection(kb.meta, RELRAG_S3_COLLECTION_ID)
+    ]
+    if len(matching) != 1:
+        return True, None
+    kb = matching[0]
+    if (
+        kb.user_id == user.id
+        or (user.role == 'admin' and webui_config.BYPASS_ADMIN_ACCESS_CONTROL)
+        or await AccessGrants.has_access(
+            user_id=user.id, resource_type='knowledge', resource_id=kb.id, permission='read'
+        )
+    ):
+        return True, kb
+    return True, None
+
+
+async def _search_passages(
+    provider, connection, knowledge, user, url, payload, headers, file_names, timing=None, *, file_id=None
+):
+    if _scoped_collection(knowledge, provider):
+        if file_names is None:
+            file_names = await _membership_file_names(knowledge, file_id)
+        if not file_names and not knowledge.meta['external'].get('test_only'):
+            return []
+        payload['filters'] = {'knowledge_id': {'eq': knowledge.id}}
+        if file_id is not None:
+            # Filter before ranking and independently validate the returned
+            # external_ref_id. Vector Store file_id can refer to a deduplicated document.
+            if file_id not in file_names:
+                return []
+            payload['filters']['external_ref_id'] = {'eq': file_id}
+            file_names = {file_id: file_names[file_id]}
+    elif file_id is not None:
+        raise KnowledgeSearchUnavailable()
+    timeout = (connection.get('config') or {}).get('timeout') or 30
+    # Keep on upgrade. Use the regular scoped client even for an unsaved admin probe.
+    if timing is not None:
+        options = payload if provider == 'relrag' else payload['ranking_options']['relrag']
+        options['trace_search'] = True
+        if 'benchmark_embedding' in timing:
+            options['benchmark_embedding'] = timing['benchmark_embedding']
+        headers['Cache-Control'] = 'no-cache'
+        timing['sent'] = time.perf_counter()
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        body = await _search_response(client, url, payload, headers)
+    if timing is not None:
+        timing['received'] = time.perf_counter()
+    return _normalize_passages(body, provider, knowledge, file_names)
+
+
+async def _folder_delegates_knowledge(uid, folder_id, knowledge):
+    # Recheck both ends of the share at signing time. A client-provided folder id
+    # or an earlier snapshot of folder.data cannot by itself grant KB access.
+    from open_webui.models.folders import Folders
+    from open_webui.utils.access_control.files import get_owner_accessible_folder_files
+    from open_webui.utils.access_control.folders import has_folder_access
+
+    folder = await Folders.get_folder_by_id(folder_id)
+    if not folder or not await has_folder_access(uid, folder, 'read', db=None):
+        return False
+    if not webui_config.BYPASS_ADMIN_ACCESS_CONTROL and folder.user_id != knowledge.user_id:
+        if not await AccessGrants.has_access(
+            user_id=folder.user_id, resource_type='knowledge', resource_id=knowledge.id, permission='read'
+        ):
+            return False
+    return any(
+        entry.get('type') == 'collection' and entry.get('id') == knowledge.id
+        for entry in await get_owner_accessible_folder_files(folder)
+    )
+
+
+async def _relrag_assertion(user, knowledge, provider, file_id, folder_id=None):
+    from open_webui.retrieval.relrag_obo import (
+        get_openwebui_relrag_principal,
+        issue_openwebui_obo_assertion,
+    )
+
+    try:
+        principal = get_openwebui_relrag_principal(user)
+        if not _scoped_collection(knowledge, provider) or knowledge.meta['external'].get('test_only'):
+            return issue_openwebui_obo_assertion(principal)
+
+        # Check live grants at the signing boundary, including direct tool and benchmark calls.
+        uid = user.get('id') if isinstance(user, dict) else getattr(user, 'id', None)
+        role = user.get('role') if isinstance(user, dict) else getattr(user, 'role', None)
+        if not uid or not (
+            uid == knowledge.user_id
+            or (role == 'admin' and webui_config.BYPASS_ADMIN_ACCESS_CONTROL)
+            or await AccessGrants.has_access(
+                user_id=uid, resource_type='knowledge', resource_id=knowledge.id, permission='read'
+            )
+            or (folder_id and await _folder_delegates_knowledge(uid, folder_id, knowledge))
+        ):
+            raise KnowledgeSearchUnavailable(403)
+        return issue_openwebui_obo_assertion(principal, read_target=(RELRAG_S3_COLLECTION_ID, knowledge.id, file_id))
+    except RuntimeError as exc:
+        raise _search_error(exc) from None
+
+
+async def _retrieve_relrag(
+    connection, knowledge, query, count, user=None, *, file_names=None, timing=None, file_id=None, folder_id=None
+) -> list[dict]:
+    source = ((knowledge.meta or {}).get('external') or {}).get('source') or {}
+    collection_id = source.get('name')
+    if not collection_id:
+        raise RuntimeError('RelRAG Search Index UUID is not configured')
+    if not is_relrag_connection(connection, 'relrag'):
+        raise RuntimeError('RelRAG knowledge requires the configured RELRAG_API_URL')
+    token = await _relrag_assertion(user, knowledge, 'relrag', file_id, folder_id)
+    config = connection.get('config') or {}
+    endpoint = connection['endpoint']
+    url = f'{endpoint.rstrip("/")}/v1/collections/{quote(str(collection_id), safe="")}/search'
+    payload = {
+        'query': query,
+        'limit': count,
+        'fusion': config.get('fusion', 'rrf'),
+        'candidate_limit': config.get('candidate_limit', 100),
+        **RelRAGSearchOptions.model_validate(config).search_payload(),
+    }
+    headers = relrag_api_headers(token)
+    return await _search_passages(
+        'relrag', connection, knowledge, user, url, payload, headers, file_names, timing, file_id=file_id
+    )
+
+
+async def _retrieve_litellm(
+    connection, knowledge, query, count, user=None, *, file_names=None, timing=None, file_id=None, folder_id=None
+) -> list[dict]:
+    source = ((knowledge.meta or {}).get('external') or {}).get('source') or {}
+    vector_store_id = source.get('name')
+    if not vector_store_id:
+        raise RuntimeError('LiteLLM vector store ID is not configured')
+    api_key = (connection.get('auth_config') or {}).get('api_key')
+    if not api_key:
+        raise RuntimeError('LiteLLM API key is not configured')
+    endpoint = (connection.get('endpoint') or '').rstrip('/')
+    url = f'{endpoint}/vector_stores/{quote(str(vector_store_id), safe="")}/search'
+    payload = {'query': query, 'max_num_results': count}
+    scoped = _scoped_collection(knowledge, 'litellm')
+    # Keep on Open WebUI upgrades. Stock LiteLLM authenticates the service via
+    # Authorization and forwards X-API-Key as the RelRAG bearer on this gateway only.
+    headers = {'Authorization': f'Bearer {api_key}'}
+    if is_relrag_connection(connection, 'litellm'):
+        headers['X-API-Key'] = await _relrag_assertion(user, knowledge, 'litellm', file_id, folder_id)
+        # Keep on upgrade. Only the trusted RelRAG gateway accepts this Vector Store extension.
+        options = RelRAGSearchOptions.model_validate(connection.get('config') or {})
+        payload['ranking_options'] = {'relrag': options.search_payload()}
+    elif scoped:
+        raise RuntimeError('RelRAG knowledge requires the configured RELRAG_LITELLM_URL')
+
+    return await _search_passages(
+        'litellm', connection, knowledge, user, url, payload, headers, file_names, timing, file_id=file_id
+    )
 
 
 async def _openai_vector_store_request(
@@ -613,17 +933,51 @@ async def retrieve_external_knowledge(
     queries: list[str],
     count: int,
     user=None,
+    original_query: str | None = None,
+    *,
+    file_id: str | None = None,
+    folder_id: str | None = None,
 ) -> dict:
     external = (knowledge.meta or {}).get('external', {})
     connection_id = external.get('connection_id')
-    if not connection_id:
-        raise RuntimeError('External knowledge connection is not configured')
+    try:
+        if not connection_id:
+            raise RuntimeError('External knowledge connection is not configured')
+        connection = await _get_external_connection(connection_id)
+        if not connection:
+            raise RuntimeError('External knowledge connection not found')
 
-    connection = await _get_external_connection(connection_id)
-    if not connection:
-        raise RuntimeError('External knowledge connection not found')
+        # Preserve the original sheet / row constraints when the generated queries split them.
+        if original_query and is_relrag_collection(knowledge.meta, RELRAG_S3_COLLECTION_ID):
+            queries = list(dict.fromkeys([original_query, *queries]))
+        return await retrieve_external_knowledge_for_connection(
+            request, knowledge, connection, queries, count, user=user, file_id=file_id, folder_id=folder_id
+        )
+    except KnowledgeSearchUnavailable:
+        raise
+    except Exception as exc:
+        # Chat otherwise interprets configuration, OIDC or transport failures as zero hits.
+        if (external.get('provider') or '').lower() in ('relrag', 'litellm') or external.get('managed_storage'):
+            raise KnowledgeSearchUnavailable() from exc
+        raise
 
-    return await retrieve_external_knowledge_for_connection(request, knowledge, connection, queries, count, user=user)
+
+def _merge_passages(batches, count):
+    """Retain top hits from distinct subqueries without duplicating citations."""
+    seen = set()
+    for row in zip_longest(*batches):
+        for hit in row:
+            if hit is None:
+                continue
+            key = hit['metadata'].get('citation_key')
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            yield hit
+            count -= 1
+            if count <= 0:
+                return
 
 
 async def retrieve_external_knowledge_for_connection(
@@ -633,6 +987,10 @@ async def retrieve_external_knowledge_for_connection(
     queries: list[str],
     count: int,
     user=None,
+    *,
+    timing=None,
+    file_id: str | None = None,
+    folder_id: str | None = None,
 ) -> dict:
     auth_config = connection.get('auth_config') or {}
     if not connection.get('enabled', True):
@@ -642,19 +1000,40 @@ async def retrieve_external_knowledge_for_connection(
     chunks = []
     provider = (connection.get('provider') or '').lower()
 
+    scope = {}
+    if _scoped_collection(knowledge, provider):
+        if not is_relrag_connection(connection) or not knowledge.id:
+            raise KnowledgeSearchUnavailable()
+        scope['file_names'] = await _membership_file_names(knowledge, file_id)
+        if folder_id is not None:
+            scope['folder_id'] = folder_id
+        if file_id is not None:
+            scope['file_id'] = file_id
+        if timing is not None:
+            scope['timing'] = timing
+    elif file_id is not None:
+        raise KnowledgeSearchUnavailable()
+
     retrieve = {
         'qdrant': _retrieve_qdrant,
         'milvus': _retrieve_milvus,
         'pgvector': _retrieve_pgvector,
         'openai': _retrieve_openai,
+        'relrag': _retrieve_relrag,
+        'litellm': _retrieve_litellm,
     }.get(provider)
     if not retrieve:
         raise RuntimeError(f'Unsupported external knowledge provider: {connection.get("provider")}')
 
-    embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None)
-    query_chunks = await asyncio.gather(
-        *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
-    )
+    embedding_function = getattr(getattr(getattr(request, 'app', None), 'state', None), 'EMBEDDING_FUNCTION', None)
+    if provider in ('relrag', 'litellm'):
+        query_chunks = await asyncio.gather(
+            *(retrieve(connection, knowledge, query, count, user=user, **scope) for query in queries)
+        )
+    else:
+        query_chunks = await asyncio.gather(
+            *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
+        )
 
     if (connection.get('config') or {}).get('rerank'):
         query_chunks = await asyncio.gather(
@@ -669,16 +1048,20 @@ async def retrieve_external_knowledge_for_connection(
             key=lambda chunk: float('-inf') if chunk['distance'] is None else chunk['distance'],
             reverse=True,
         )
+    elif scope:
+        # Preserve distinct anchors even where multiple passages have identical text.
+        merged = _merge_passages(query_chunks, count)
     else:
         # Score direction differs per provider and metric, so merge by rank
         merged = (chunk for chunks_at_rank in zip_longest(*query_chunks) for chunk in chunks_at_rank if chunk)
 
-    seen_contents = set()
+    seen = set()
     for chunk in merged:
-        if chunk['content'] not in seen_contents:
-            seen_contents.add(chunk['content'])
+        key = chunk['metadata'].get('citation_key') if scope else None
+        key = key or chunk['content']
+        if key not in seen:
+            seen.add(key)
             chunks.append(chunk)
-
     chunks = chunks[:count]
     log.info(
         'external_knowledge_retrieval knowledge_id=%s connection_id=%s provider=%s user_id=%s latency_ms=%s result_count=%s',
@@ -695,3 +1078,111 @@ async def retrieve_external_knowledge_for_connection(
         'metadatas': [[chunk['metadata'] for chunk in chunks]],
         'distances': [[chunk['distance'] for chunk in chunks]],
     }
+
+
+_TRACE_STAGES = ('scope', 'config', 'embedding', 'vector', 'fts', 'trigram', 'fusion', 'metadata', 'other')
+
+
+def _checked_trace(meta, elapsed_ms, vector_search, expected_ef):
+    # Accept only the bounded numeric schema from RelRAG. Never echo gateway metadata to the admin.
+    try:
+        trace = json.loads(meta['relrag_trace_ms'])
+        if not isinstance(trace, dict) or set(trace) != {*_TRACE_STAGES, 'total'}:
+            raise ValueError
+        if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in trace.values()):
+            raise ValueError
+        total = trace.pop('total')
+        if abs(total - sum(trace.values())) > 0.01 or total > elapsed_ms + 0.01:
+            raise ValueError
+        applied = meta.get('ef_search')
+        if vector_search and (
+            type(applied) is not int
+            or not 40 <= applied <= 1000
+            or (expected_ef is not None and applied != expected_ef)
+        ):
+            raise ValueError
+        if not vector_search and applied is not None:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise KnowledgeSearchUnavailable(502, 'RelRAG не подтвердил параметры или время этапов поиска.') from exc
+    return trace, max(0, elapsed_ms - total), applied
+
+
+def _percentiles(values):
+    # Linear interpolation at (n-1)*q, same convention as the offline comparison.
+    p95 = values[0] if len(values) == 1 else statistics.quantiles(values, n=20, method='inclusive')[-1]
+    return {
+        'p50_ms': round(statistics.median(values), 3),
+        'p95_ms': round(p95, 3),
+    }
+
+
+async def benchmark_relrag_search(*, request, knowledge, connection, query, count, user, benchmark_mode='fast'):
+    """Yield a warm-up confirmation, then cumulative statistics after each scoped search."""
+    options = RelRAGSearchOptions.model_validate(connection['config'])
+    vector_search = options.retrieval_mode in ('vector', 'hybrid')
+    expected_ef = options.ef_search if vector_search else None
+    # Keep the prepared vector server-side and local to this run on Open WebUI upgrades.
+    # The gateway still authenticates each query and RelRAG rechecks the search scope.
+    reuse = vector_search and benchmark_mode == 'fast'
+    prepared = None
+    info = {'benchmark_mode': benchmark_mode, 'total': 20, 'embedding_once_ms': None}
+    samples = []
+    for iteration in range(info['total'] + 1):
+        if request is not None and await request.is_disconnected():
+            raise HTTPException(499, 'Benchmark cancelled.')
+        timing = {'benchmark_embedding': prepared or 'prepare'} if reuse else {}
+        started = time.perf_counter()
+        data = await retrieve_external_knowledge_for_connection(
+            request,
+            knowledge,
+            connection,
+            [query],
+            count,
+            user=user,
+            timing=timing,
+        )
+        finished = time.perf_counter()
+        hits = data['metadatas'][0]
+        if not hits:
+            raise HTTPException(422, 'Нет доступных фрагментов для замера. Измените запрос или базу знаний.')
+        trace, transport, expected_ef = _checked_trace(
+            hits[0],
+            (timing['received'] - timing['sent']) * 1000,
+            vector_search,
+            expected_ef,
+        )
+        reused = hits[0].get('relrag_embedding_reused')
+        if reuse and iteration:
+            if type(reused) is not int or reused != 1 or trace['embedding'] != 0:
+                raise KnowledgeSearchUnavailable(502, 'RelRAG не подтвердил повторное использование эмбеддинга.')
+        elif reused is not None:
+            raise KnowledgeSearchUnavailable(502)
+        if not iteration:
+            if reuse:
+                prepared = hits[0].get('relrag_benchmark_embedding')
+                if not isinstance(prepared, str) or not 0 < len(prepared) <= 32768 or prepared == 'prepare':
+                    raise KnowledgeSearchUnavailable(502, 'RelRAG не подготовил эмбеддинг для быстрого замера.')
+                info['embedding_once_ms'] = trace['embedding']
+            yield {**info, 'type': 'warmup', 'samples': 0}
+            continue
+        samples.append(
+            {
+                'total': (finished - started) * 1000,
+                'webui_prepare': (timing['sent'] - started) * 1000,
+                'transport': transport,
+                **trace,
+                'webui_finish': (finished - timing['received']) * 1000,
+            }
+        )
+        yield {
+            **info,
+            'type': 'complete' if iteration == info['total'] else 'progress',
+            'ef_search': expected_ef,
+            'samples': iteration,
+            **_percentiles([s['total'] for s in samples]),
+            'stages': [
+                {'id': key, **_percentiles([s[key] for s in samples])}
+                for key in ('webui_prepare', 'transport', *_TRACE_STAGES, 'webui_finish')
+            ],
+        }

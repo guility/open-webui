@@ -1,0 +1,557 @@
+"""Exercise S3 registration, scoped removal and soft deletion at the Open WebUI API boundary."""
+
+import hashlib
+import io
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from botocore.exceptions import ClientError
+from fastapi import HTTPException, UploadFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'backend'))
+from open_webui.models.files import FileModel, Files
+from open_webui.models.knowledge import KnowledgeModel, Knowledges
+from open_webui.retrieval import relrag_obo
+from open_webui.routers import files, knowledge
+from open_webui.storage.provider import LocalStorageProvider, S3StorageProvider
+
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+USER = SimpleNamespace(id='owner', role='user', email='me@example.test', name='Owner', oauth={'test': {'sub': 'sub'}})
+
+
+@pytest.fixture
+def state(monkeypatch):
+    kb = KnowledgeModel(
+        id='kb',
+        user_id=USER.id,
+        name='KB',
+        description='',
+        created_at=1,
+        updated_at=1,
+        meta={
+            'source': 'external',
+            'external': {
+                'provider': 'litellm',
+                'connection_id': 'conn',
+                'source': {'name': 'index', 'type': 'collection'},
+            },
+        },
+    )
+    calls, records, links, objects = [], {}, set(), {}
+
+    def put_object(**obj):
+        calls.append(obj['Bucket'])
+        objects[obj['Bucket'], obj['Key']] = obj
+
+    def head_object(Bucket, Key):
+        if (Bucket, Key) not in objects:
+            raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+        obj = objects[Bucket, Key]
+        return {'Metadata': obj['Metadata'], 'ContentLength': len(obj['Body'])}
+
+    storage = object.__new__(S3StorageProvider)
+    storage.relrag_managed = True
+    storage.bucket_name = 'bucket'
+    storage.ingress_bucket_name = 'ingress'
+    storage.relrag_domain = 'test'
+    storage.dedup_secret = b'x' * 32
+    storage.s3_client = Mock(put_object=Mock(side_effect=put_object), head_object=Mock(side_effect=head_object))
+    monkeypatch.setattr(LocalStorageProvider, 'delete_file', Mock())
+    for router in [files, knowledge]:
+        monkeypatch.setattr(router, 'Storage', storage)
+        monkeypatch.setattr(router, 'RELRAG_MANAGED_STORAGE', True)
+        monkeypatch.setattr(router, 'S3_BUCKET_NAME', 'bucket')
+        monkeypatch.setattr(router, 'RELRAG_S3_COLLECTION_ID', 'index', raising=False)
+        monkeypatch.setattr(router, 'publish_event', AsyncMock())
+        monkeypatch.setattr(router, 'ASYNC_VECTOR_DB_CLIENT', AsyncMock())
+        monkeypatch.setattr(router, 'has_access_to_file', AsyncMock(return_value=False))
+    monkeypatch.setattr(knowledge, 'require_relrag_connection', AsyncMock(), raising=False)
+    monkeypatch.setattr(
+        files.Config,
+        'get',
+        AsyncMock(side_effect=lambda key, default=None: 1 if key == 'rag.file.max_size' else default),
+    )
+    monkeypatch.setattr(files.AccessGrants, 'has_access', AsyncMock(return_value=False))
+    monkeypatch.setattr(Knowledges, 'get_knowledge_by_id', AsyncMock(return_value=kb))
+    monkeypatch.setattr(Knowledges, 'get_directory_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(Knowledges, 'get_file_metadatas_by_id', AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        Knowledges,
+        'get_knowledges_by_file_id',
+        AsyncMock(
+            side_effect=lambda file_id, **kw: [kb.model_copy(update={'id': k}) for k, f in links if f == file_id]
+        ),
+    )
+    monkeypatch.setattr(
+        Knowledges,
+        'has_file',
+        AsyncMock(side_effect=lambda knowledge_id, file_id, **kw: (knowledge_id, file_id) in links),
+    )
+
+    async def insert(user_id, form, **kw):
+        file = FileModel(**form.model_dump(), user_id=user_id, created_at=1, updated_at=1)
+        records[file.id] = file
+        return file
+
+    async def link(knowledge_id, file_id, **kw):
+        calls.append('link')
+        links.add((knowledge_id, file_id))
+        return True
+
+    async def unlink(knowledge_id, file_id, **kw):
+        calls.append('unlink')
+        links.discard((knowledge_id, file_id))
+        return True
+
+    async def delete(file_id, **kw):
+        calls.append('delete')
+        return bool(records.pop(file_id))
+
+    def update(id, values, field):
+        getattr(records[id], field).update(values)
+        return records[id]
+
+    monkeypatch.setattr(Knowledges, 'add_file_to_knowledge_by_id', AsyncMock(side_effect=link))
+    monkeypatch.setattr(Knowledges, 'remove_file_from_knowledge_by_id', AsyncMock(side_effect=unlink))
+    monkeypatch.setattr(
+        Knowledges,
+        'lock_file_for_removal',
+        AsyncMock(
+            side_effect=lambda file, **kw: (
+                {k for k, f in links if f == file.id},
+                any(other.id != file.id and other.path == file.path for other in records.values()),
+            )
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(Files, 'insert_new_file', AsyncMock(side_effect=insert))
+    monkeypatch.setattr(Files, 'delete_file_by_id', AsyncMock(side_effect=delete))
+    monkeypatch.setattr(Files, 'get_file_by_id', AsyncMock(side_effect=lambda id, **kw: records.get(id)))
+    monkeypatch.setattr(
+        Files,
+        'get_files_by_ids',
+        AsyncMock(side_effect=lambda ids, **kw: [records[i] for i in set(ids) if i in records]),
+    )
+    monkeypatch.setattr(
+        Files, 'update_file_data_by_id', AsyncMock(side_effect=lambda id, data, **kw: update(id, data, 'data'))
+    )
+    monkeypatch.setattr(
+        Files, 'update_file_metadata_by_id', AsyncMock(side_effect=lambda id, meta, **kw: update(id, meta, 'meta'))
+    )
+    monkeypatch.setattr(files, 'process_file', AsyncMock())
+    monkeypatch.setattr(files, 'index_file', AsyncMock())
+    monkeypatch.setattr(files, 'emit_to_users', AsyncMock())
+    monkeypatch.setattr(
+        Knowledges, 'get_file_ids_by_id', AsyncMock(side_effect=lambda key, **kw: [f for k, f in links if k == key])
+    )
+    remote = AsyncMock(side_effect=lambda *a, **kw: calls.append('remote') or 2100000000)
+    db = AsyncMock()
+    db.add = Mock()
+    monkeypatch.setattr(relrag_obo, 'delete_relrag_file_reference', remote)
+    sync = AsyncMock()
+    monkeypatch.setattr(relrag_obo, 'sync_relrag_knowledge_memberships', sync)
+    monkeypatch.setattr(
+        Knowledges,
+        'get_membership_file_names',
+        AsyncMock(side_effect=lambda key, **kw: {f: records[f].filename for k, f in links if k == key}),
+    )
+    return SimpleNamespace(
+        kb=kb,
+        sync=sync,
+        calls=calls,
+        records=records,
+        links=links,
+        objects=objects,
+        remote=remote,
+        db=db,
+        storage=storage,
+        put_object=put_object,
+    )
+
+
+async def upload(state, content=b'hello', **metadata):
+    result = await files.upload_file_handler(
+        None, UploadFile(io.BytesIO(content), filename='test.txt'), metadata, False, False, USER, db=None
+    )
+    return state.records[result['id']] if isinstance(result, dict) else result
+
+
+@pytest.mark.parametrize('code', [403, 404, 413])
+async def test_reject_before_s3_or_file_insert(state, code):
+    if code == 403:
+        state.kb.user_id = 'other'
+    with pytest.raises(HTTPException) as exc:
+        await upload(
+            state,
+            content=b'x' * (1024 * 1024 + 1) if code == 413 else b'hello',
+            knowledge_id='kb',
+            directory_id='missing' if code == 404 else None,
+        )
+    assert exc.value.status_code == code
+    assert not state.calls and not state.records
+
+
+async def test_personal_attachment_never_publishes_or_calls_relrag(state):
+    file = await upload(state, relrag_managed=True)
+    assert state.calls == ['bucket']
+    assert file.meta['relrag_managed'] is False
+    await files.update_file_data_content_by_id(None, file.id, files.ContentForm(content='new'), USER, None)
+    files.process_file.assert_awaited_once()
+    await files.delete_file_by_id(None, file.id, USER, None)
+    state.remote.assert_not_awaited()
+    files.ASYNC_VECTOR_DB_CLIENT.delete_collection.assert_awaited_once_with(collection_name=f'file-{file.id}')
+
+
+@pytest.mark.parametrize('direct', [False, True])
+async def test_managed_deletion_without_local_vector_db(state, direct):
+    file = await upload(state, knowledge_id='kb')
+    # A slim deployment has no local index. A failed cleanup after commit must
+    # never turn an already completed RelRAG deletion into a client error.
+    for router in (files, knowledge):
+        router.ASYNC_VECTOR_DB_CLIENT.delete.side_effect = HTTPException(503, 'No local index')
+        router.ASYNC_VECTOR_DB_CLIENT.has_collection.side_effect = HTTPException(503, 'No local index')
+    if direct:
+        await files.delete_file_by_id(None, file.id, USER, None)
+    else:
+        form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+        await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+    if direct:
+        state.remote.assert_awaited_once_with(file.id, USER, mode='soft')
+    else:
+        state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
+    assert not state.records and not state.links
+    for router in (files, knowledge):
+        router.ASYNC_VECTOR_DB_CLIENT.delete.assert_not_awaited()
+        router.ASYNC_VECTOR_DB_CLIENT.has_collection.assert_not_awaited()
+
+
+async def test_managed_registration_is_after_link_with_verified_hash(state):
+    file = await upload(state, knowledge_id='kb', file_hash='spoofed')
+    assert state.calls == ['bucket', 'link', 'ingress']
+    assert file.meta['relrag_managed'] and file.data['status'] == 'completed'
+    manifest = json.loads(state.objects['ingress', f'__relrag_refs/openwebui/{file.id}.json']['Body'])
+    assert manifest['sha256'] == file.meta['file_hash'] == hashlib.sha256(b'hello').hexdigest()
+    assert manifest['external_ref_id'] == file.id and manifest['filename'] == file.filename
+    assert manifest['metadata']['OpenWebUI-Knowledge-Id'] == 'kb'
+    assert file.path == 's3://bucket/' + manifest['blob_key']
+
+
+@pytest.mark.parametrize('batch', [False, True])
+async def test_promote_existing_attachment_once_then_share_same_ref(state, batch):
+    file = await upload(state)
+    assert 'ingress' not in state.calls
+    file.data = {'status': 'completed', 'content': 'old local extraction'}
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    for target in ['kb', 'kb', 'other']:
+        state.kb.id = target
+        if batch:
+            await knowledge.add_files_to_knowledge_batch(None, target, [form, form], USER, None)
+        else:
+            await knowledge.add_file_to_knowledge_by_id(None, target, form, USER, None)
+    assert state.calls == ['bucket', 'link', 'ingress', 'link']
+    assert file.meta['relrag_managed'] is True
+    assert state.links == {('kb', file.id), ('other', file.id)}
+    state.sync.assert_awaited_once_with('other', [file.id], USER, operation='add')
+
+
+@pytest.mark.parametrize('direct', [False, True])
+async def test_relrag_access_denied_keeps_link_and_reports_forbidden(state, direct):
+    file = await upload(state, knowledge_id='kb')
+    request = httpx.Request('DELETE', 'https://relrag.test/v1/external/files/' + file.id)
+    state.remote.side_effect = httpx.HTTPStatusError(
+        'Forbidden', request=request, response=httpx.Response(403, request=request)
+    )
+    with pytest.raises(HTTPException) as denied:
+        if direct:
+            await files.delete_file_by_id(None, file.id, USER, None)
+        else:
+            form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+            await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+    assert denied.value.status_code == 403
+    assert ('kb', file.id) in state.links and file.id in state.records
+
+
+@pytest.mark.parametrize('direct', [False, True])
+async def test_full_user_and_delete_before_unlink_even_after_remote_failure(state, direct):
+    file = await upload(state, knowledge_id='kb')
+
+    async def remove():
+        if direct:
+            return await files.delete_file_by_id(None, file.id, USER, None)
+        form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+        return await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+
+    state.remote.side_effect = RuntimeError('offline')
+    with pytest.raises(HTTPException) as exc:
+        await remove()
+    assert exc.value.status_code == 503
+    assert ('kb', file.id) in state.links and file.id in state.records
+    if direct:
+        state.remote.assert_awaited_once_with(file.id, USER, mode='soft')
+    else:
+        state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=False)
+    state.remote.side_effect = lambda *a, **kw: state.calls.append('remote') or 2100000000
+    await remove()
+    assert state.calls.index('remote') < state.calls.index('unlink')
+    assert not state.records and not state.links
+
+
+@pytest.mark.parametrize('shared,delete', [(True, True), (False, False)])
+async def test_unlink_preserves_shared_or_retained_file(state, shared, delete):
+    file = await upload(state, knowledge_id='kb')
+    if shared:
+        state.links.add(('other', file.id))
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, delete, USER, None)
+    assert file.id in state.records and ('kb', file.id) not in state.links
+    state.remote.assert_not_awaited()
+    state.sync.assert_awaited_once_with('kb', [file.id], USER, operation='remove')
+
+
+@pytest.mark.parametrize('role', ['user', 'admin'])
+async def test_knowledge_removal_requires_the_same_write_access_as_the_viewer(state, monkeypatch, role):
+    file = await upload(state, knowledge_id='kb')
+    monkeypatch.setattr(knowledge, 'BYPASS_ADMIN_ACCESS_CONTROL', False)
+    actor = SimpleNamespace(id='reader', role=role)
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    with pytest.raises(HTTPException) as exc:
+        await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, False, actor, None)
+    assert exc.value.status_code == 403
+    state.sync.assert_not_awaited()
+    assert state.links == {('kb', file.id)}
+    assert file.id in state.records
+
+
+async def test_removing_one_of_two_equal_names_keeps_the_other_link_and_blob(state):
+    first = await upload(state, content=b'first', knowledge_id='kb')
+    second = await upload(state, content=b'other', knowledge_id='kb')
+    state.links.add(('control', first.id))
+    before = set(state.objects)
+    form = knowledge.KnowledgeFileIdForm(file_id=first.id)
+    await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+    assert state.links == {('control', first.id), ('kb', second.id)}
+    assert set(state.objects) == before and set(state.records) == {first.id, second.id}
+    state.remote.assert_not_awaited()
+    state.sync.assert_awaited_once_with('kb', [first.id], USER, operation='remove')
+
+
+async def test_editor_removal_hides_last_file_from_owner_and_saves_recovery_record(state, monkeypatch):
+    file = await upload(state, knowledge_id='kb')
+    editor = SimpleNamespace(id='editor', role='user')
+    monkeypatch.setattr(knowledge.AccessGrants, 'has_access', AsyncMock(return_value=True))
+    state.remote.side_effect = None
+    state.remote.return_value = 2100000000
+    db = AsyncMock()
+    db.add = Mock()
+    await knowledge.remove_file_from_knowledge_by_id(
+        None, 'kb', knowledge.KnowledgeFileIdForm(file_id=file.id), True, editor, db
+    )
+    assert not state.records and not state.links
+    state.remote.assert_awaited_once_with(file.id, editor, mode='trash', knowledge_id='kb', keep_blob=False)
+    saved = db.add.call_args.args[0]
+    assert saved.file_id == file.id and saved.knowledge_id == 'kb' and saved.expires_at == 2100000000
+    assert saved.snapshot['user_id'] == USER.id
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+async def test_last_membership_preserves_a_separate_attachment_with_identical_bytes(state):
+    private = await upload(state)
+    file = await upload(state, knowledge_id='kb')
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+    state.remote.assert_awaited_once_with(file.id, USER, mode='trash', knowledge_id='kb', keep_blob=True)
+    assert set(state.records) == {private.id} and not state.links
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+async def test_conflicting_remote_memberships_never_drop_the_local_link(state):
+    file = await upload(state, knowledge_id='kb')
+    request = httpx.Request('DELETE', 'https://relrag.test/v1/external/files/' + file.id)
+    state.remote.side_effect = httpx.HTTPStatusError(
+        'Conflict', request=request, response=httpx.Response(409, request=request)
+    )
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    with pytest.raises(HTTPException) as error:
+        await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, True, USER, state.db)
+    assert error.value.status_code == 409
+    assert state.links == {('kb', file.id)} and file.id in state.records
+    state.sync.assert_not_awaited()
+
+
+async def test_second_base_failure_removes_only_new_link(state):
+    file = await upload(state, knowledge_id='kb')
+    state.sync.assert_not_awaited()
+    state.kb.id = 'other'
+    state.sync.side_effect = RuntimeError('offline')
+    with pytest.raises(HTTPException) as exc:
+        form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+        await knowledge.add_file_to_knowledge_by_id(None, 'other', form, USER, None)
+    assert exc.value.status_code == 503
+    assert state.links == {('kb', file.id)}
+    assert state.calls.count('ingress') == 1
+
+
+@pytest.mark.parametrize('operation', ['remove', 'delete', 'reset', 'sync', 'directory'])
+async def test_pending_manifest_cannot_be_detached_before_registration(state, monkeypatch, operation):
+    first = await upload(state, knowledge_id='kb')
+    request = httpx.Request('PUT', 'https://example.test')
+    state.sync.side_effect = httpx.HTTPStatusError(
+        'private upstream details', request=request, response=httpx.Response(409, request=request)
+    )
+    monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', True)
+    monkeypatch.setattr(Knowledges, 'get_directory_by_id', AsyncMock(return_value=SimpleNamespace(knowledge_id='kb')))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id_and_directory_id', AsyncMock(return_value=[first]))
+    monkeypatch.setattr(Knowledges, 'delete_directory', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'delete_knowledge_by_id', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'reset_knowledge_by_id', AsyncMock(return_value=state.kb))
+    monkeypatch.setattr(knowledge.Models, 'get_all_models', AsyncMock(return_value=[]))
+    monkeypatch.setattr(knowledge, 'remove_knowledge_base_metadata_embedding', AsyncMock())
+    with pytest.raises(HTTPException) as exc:
+        if operation == 'remove':
+            form = knowledge.KnowledgeFileIdForm(file_id=first.id)
+            await knowledge.remove_file_from_knowledge_by_id(None, 'kb', form, False, USER, None)
+        elif operation == 'delete':
+            await knowledge.delete_knowledge_by_id(None, 'kb', USER, None)
+        elif operation == 'reset':
+            await knowledge.reset_knowledge_by_id(None, 'kb', True, USER, None)
+        elif operation == 'sync':
+            form = knowledge.SyncCleanupForm(file_ids=[], dir_ids=['dir'])
+            await knowledge.sync_knowledge_cleanup('kb', form, USER, None)
+        else:
+            await knowledge.delete_knowledge_directory(None, 'kb', 'dir', False, USER, None)
+    assert exc.value.status_code == 409 and 'private' not in exc.value.detail
+    state.sync.assert_awaited_once_with('kb', [first.id], USER, operation='remove')
+    assert ('kb', first.id) in state.links
+    Knowledges.delete_directory.assert_not_called()
+    Knowledges.reset_knowledge_by_id.assert_not_called()
+    Knowledges.delete_knowledge_by_id.assert_not_called()
+    knowledge.remove_knowledge_base_metadata_embedding.assert_not_called()
+
+
+async def test_cannot_edit_managed_index(state):
+    file = await upload(state, knowledge_id='kb')
+    with pytest.raises(HTTPException) as exc:
+        await files.update_file_data_content_by_id(None, file.id, files.ContentForm(content='new'), USER, None)
+    assert exc.value.status_code == 409
+    files.process_file.assert_not_called()
+
+
+async def test_dedup_shares_bytes_but_keeps_independent_file_ids(state):
+    first = await upload(state, knowledge_id='kb')
+    second = await upload(state, knowledge_id='kb')
+    third = await upload(state, b'changed', knowledge_id='kb')
+    assert first.id != second.id and first.path == second.path != third.path
+    assert state.calls.count('bucket') == 2 and state.calls.count('ingress') == 3
+    await files.delete_file_by_id(None, second.id, USER, None)
+    state.remote.assert_awaited_once_with(second.id, USER, mode='soft')
+    assert set(state.records) == {first.id, third.id}
+    state.storage.s3_client.delete_object.assert_not_called()
+
+
+async def test_failed_s3_link_can_be_retried(state):
+    file = await upload(state)
+    form = knowledge.KnowledgeFileIdForm(file_id=file.id)
+    state.storage.s3_client.put_object.side_effect = ClientError({'Error': {'Code': '503'}}, 'PutObject')
+    with pytest.raises(HTTPException) as exc:
+        await knowledge.add_file_to_knowledge_by_id(None, 'kb', form, USER, None)
+    assert exc.value.status_code == 503 and not state.links
+    assert not file.meta['relrag_managed']
+    state.storage.s3_client.put_object.side_effect = state.put_object
+    await knowledge.add_file_to_knowledge_by_id(None, 'kb', form, USER, None)
+    assert file.meta['relrag_managed'] and state.calls.count('ingress') == 1
+
+
+async def test_failed_db_link_does_not_publish_or_stay_pending(state):
+    Knowledges.add_file_to_knowledge_by_id.side_effect = None
+    Knowledges.add_file_to_knowledge_by_id.return_value = None
+    with pytest.raises(HTTPException):
+        await files.upload_file_handler(
+            None,
+            UploadFile(io.BytesIO(b'hello'), filename='test.txt'),
+            {'knowledge_id': 'kb'},
+            True,
+            False,
+            USER,
+            db=None,
+        )
+    assert 'ingress' not in state.calls
+    assert all(file.data.get('status') != 'pending' for file in state.records.values())
+
+
+async def test_untrusted_connection_rejected_before_upload(state):
+    knowledge.require_relrag_connection.side_effect = HTTPException(status_code=503)
+    with pytest.raises(HTTPException) as exc:
+        await upload(state, knowledge_id='kb')
+    assert exc.value.status_code == 503 and not state.calls
+
+
+@pytest.mark.parametrize('batch', [False, True])
+async def test_read_only_attachment_cannot_be_made_immutable_by_another_user(state, batch):
+    own = await upload(state)
+    other = await upload(state, b'other')
+    other.user_id = 'other'
+    other.data = {'status': 'completed'}
+    knowledge.has_access_to_file.side_effect = lambda id, permission, *a, **kw: permission == 'read'
+    forms = [knowledge.KnowledgeFileIdForm(file_id=file.id) for file in [own, other]]
+    with pytest.raises(HTTPException) as exc:
+        if batch:
+            await knowledge.add_files_to_knowledge_batch(None, 'kb', forms, USER, None)
+        else:
+            await knowledge.add_file_to_knowledge_by_id(None, 'kb', forms[1], USER, None)
+    assert exc.value.status_code == 403
+    assert not state.links and 'ingress' not in state.calls
+
+
+async def test_legacy_file_flag_for_detail_and_workspace_and_fresh_indexed_text(state, monkeypatch):
+    from open_webui.models.knowledge import FileUserResponse, KnowledgeFileListResponse
+
+    file = await upload(state, knowledge_id='kb')
+    file.meta.pop('relrag_managed')
+    file.data['content'] = 'stale'
+    items = [FileUserResponse(**file.model_dump())]
+    listing = KnowledgeFileListResponse(items=items, total=1)
+    monkeypatch.setattr(Knowledges, 'search_files_by_id', AsyncMock(return_value=listing))
+    monkeypatch.setattr(relrag_obo, 'get_relrag_indexed_text', AsyncMock(return_value='fresh'))
+    result = await knowledge.get_knowledge_files_by_id('kb', user=USER, db=None)
+    assert result.model_dump()['items'][0]['meta']['relrag_managed'] is True
+    assert (await files.get_file_by_id(file.id, USER, None))['meta']['relrag_managed'] is True
+    assert await files.get_file_data_content_by_id(file.id, USER, None) == {'content': 'fresh'}
+
+
+@pytest.mark.parametrize('operation', ['reset', 'directory', 'sync'])
+async def test_cleanup_keeps_links_on_remote_failure_and_preserves_shared_files(state, monkeypatch, operation):
+    first = await upload(state, knowledge_id='kb')
+    shared = await upload(state, knowledge_id='kb')
+    state.links.add(('other', shared.id))
+    monkeypatch.setattr(knowledge, 'ENABLE_KNOWLEDGE_FILE_RETENTION', False)
+    monkeypatch.setattr(Knowledges, 'get_files_by_id', AsyncMock(return_value=[first, shared]))
+    monkeypatch.setattr(Knowledges, 'get_directory_by_id', AsyncMock(return_value=SimpleNamespace(knowledge_id='kb')))
+    monkeypatch.setattr(Knowledges, 'get_files_by_id_and_directory_id', AsyncMock(return_value=[first, shared]))
+    monkeypatch.setattr(Knowledges, 'delete_directory', AsyncMock(return_value=True))
+    monkeypatch.setattr(Knowledges, 'reset_knowledge_by_id', AsyncMock(return_value=state.kb))
+
+    async def run():
+        if operation == 'reset':
+            await knowledge.reset_knowledge_by_id(None, 'kb', True, USER, None)
+        elif operation == 'directory':
+            await knowledge.delete_knowledge_directory(None, 'kb', 'dir', False, USER, None)
+        else:
+            form = knowledge.SyncCleanupForm(file_ids=[first.id, shared.id], dir_ids=[])
+            await knowledge.sync_knowledge_cleanup('kb', form, USER, None)
+
+    state.remote.side_effect = RuntimeError('offline')
+    with pytest.raises(HTTPException) as exc:
+        await run()
+    assert exc.value.status_code == 503 and ('kb', first.id) in state.links
+    Knowledges.delete_directory.assert_not_called()
+    Knowledges.reset_knowledge_by_id.assert_not_called()
+    state.remote.reset_mock(side_effect=True)
+    await run()
+    state.remote.assert_awaited_once_with(first.id, USER, mode='soft')
+    assert shared.id in state.records and first.id not in state.records
+    state.sync.assert_awaited_once_with('kb', [shared.id], USER, operation='remove')

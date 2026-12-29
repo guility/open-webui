@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import logging
+import re
 import time
 import uuid
 import zipfile
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 from open_webui.config import (
     BYPASS_ADMIN_ACCESS_CONTROL,
     ENABLE_KNOWLEDGE_FILE_RETENTION,
+    RELRAG_MANAGED_STORAGE,
+    RELRAG_S3_COLLECTION_ID,
+    S3_BUCKET_NAME,
+    get_relrag_litellm_url,
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
@@ -33,12 +40,23 @@ from open_webui.models.knowledge import (
     KnowledgeUserResponse,
 )
 from open_webui.models.models import ModelForm, Models
+from open_webui.retrieval import assistant_bindings, relrag_memberships, relrag_private, relrag_reindex_jobs
 from open_webui.retrieval.external import (
+    benchmark_relrag_search,
     get_vector_store_ids,
     is_virtual_knowledge_id,
     list_openai_vector_stores,
     retrieve_external_knowledge,
     retrieve_external_knowledge_for_connection,
+)
+from open_webui.retrieval.relrag_managed import (
+    RelRAGSearchOptions,
+    is_relrag_blob,
+    is_relrag_collection,
+    is_relrag_connection,
+    is_relrag_file,
+    is_relrag_managed_metadata,
+    normalize_relrag_managed_metadata,
 )
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.retrieval import (
@@ -53,7 +71,7 @@ from open_webui.utils.access_control import filter_allowed_access_grants, has_pe
 from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.auth import get_admin_user, get_verified_user, get_verified_user_by_id
 from open_webui.utils.json_codec import JSONCodec
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -65,14 +83,105 @@ router = APIRouter()
 PAGE_ITEM_COUNT = 30
 
 
-async def delete_file_resource(file: FileModel, db: AsyncSession) -> bool:
+async def soft_delete_relrag_file(file: FileModel, user) -> None:
+    from open_webui.retrieval.relrag_obo import delete_relrag_file_reference
+
     try:
-        file_collection = f'file-{file.id}'
-        if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
-            await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
-    except Exception as e:
-        log.debug('This was most likely caused by bypassing embedding processing')
-        log.debug(e)
+        await delete_relrag_file_reference(file.id, user, mode='soft')
+    except (httpx.HTTPError, RuntimeError) as exc:
+        # Preserve the user's RelRAG ACL when porting the deletion hooks on upgrade.
+        # Retrying an explicitly denied write cannot repair missing permissions.
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
+            raise HTTPException(status_code=403, detail='RelRAG denied removal. The file was kept.') from exc
+        raise HTTPException(status_code=503, detail='Unable to delete the RelRAG reference. Retry later.') from exc
+
+
+async def _remove_managed_membership(knowledge_id, file, user, db, delete_file: bool) -> bool:
+    """Only the single-file action delegates removal of the final membership."""
+    from open_webui.retrieval.relrag_trash import RetainedFile
+    from open_webui.retrieval.relrag_obo import MissingRelRAGIdentity, delete_relrag_file_reference
+
+    parents, duplicate = await Knowledges.lock_file_for_removal(file, db=db)
+    if knowledge_id not in parents:
+        raise HTTPException(409, 'The file is no longer in this knowledge base.')
+    if not delete_file or parents != {knowledge_id}:
+        await relrag_memberships.change(knowledge_id, user, 'remove', [file.id])
+        return False
+
+    chat = (file.meta or {}).get('relrag_chat') is True
+    try:
+        until = await delete_relrag_file_reference(
+            file.id, user, mode='trash', knowledge_id=knowledge_id, keep_blob=duplicate or chat
+        )
+    except MissingRelRAGIdentity as exc:
+        raise HTTPException(403, 'RelRAG requires a linked user identity.') from exc
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code == 409:
+            raise HTTPException(409, 'RelRAG membership changed or is still being indexed. Refresh and retry.') from exc
+        raise HTTPException(code if code in (401, 403) else 503, 'RelRAG did not confirm file removal.') from exc
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(503, 'RelRAG did not confirm file removal.') from exc
+    if not until:
+        raise HTTPException(503, 'RelRAG did not return a retention deadline.')
+    db.add(
+        RetainedFile(
+            file_id=file.id, knowledge_id=knowledge_id, expires_at=until, snapshot=file.model_dump(mode='json')
+        )
+    )
+    if chat:
+        # The independent attachment stays owner-only. Commit the demotion with the unlink.
+        from open_webui.models.files import File
+        from sqlalchemy import update
+
+        await db.execute(update(File).where(File.id == file.id).values(meta={**file.meta, 'relrag_managed': False}))
+        return False
+    return True
+
+
+async def _prepare_file_deletion(knowledge_id, file, user, db, retired=None) -> bool:
+    """Only remove an owned, last reference. Leave the link intact on OBO failure."""
+    if file.user_id != user.id and user.role != 'admin':
+        return False
+    linked = await Knowledges.get_knowledges_by_file_id(file.id, db=db)
+    if not linked or any(k.id != knowledge_id for k in linked):
+        return False
+    if RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME):
+        await soft_delete_relrag_file(file, user)
+        if retired is not None:
+            retired.add(file.id)
+    # Keep on upgrade. Dropping a KB link must not destroy an independent chat attachment.
+    if (getattr(file, 'meta', None) or {}).get('relrag_chat') is True:
+        if not await Files.update_file_metadata_by_id(file.id, {'relrag_managed': False}, db=db):
+            raise HTTPException(500, 'Unable to restore private attachment metadata.')
+        return False
+    return True
+
+
+async def _prepare_file_removals(knowledge, files, user, db, *, delete_files: bool) -> set[str]:
+    """Keep on upgrade. Retained/shared files only lose the link to this knowledge base."""
+    retired = set()
+    to_delete = set()
+    if delete_files:
+        for file in files:
+            if await _prepare_file_deletion(knowledge.id, file, user, db, retired):
+                to_delete.add(file.id)
+    if is_relrag_managed_knowledge(knowledge):
+        remaining = [file.id for file in files if file.id not in retired]
+        await relrag_memberships.change(knowledge.id, user, 'remove', remaining)
+    return to_delete
+
+
+async def _delete_local_file_resource(file: FileModel, db: AsyncSession) -> bool:
+    # Keep in sync with the file deletion route on upgrade. RelRAG owns its index.
+    if not (RELRAG_MANAGED_STORAGE and is_relrag_file(file, S3_BUCKET_NAME)):
+        try:
+            file_collection = f'file-{file.id}'
+            if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
+                await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
+        except Exception as e:
+            log.debug('This was most likely caused by bypassing embedding processing')
+            log.debug(e)
 
     result = await Files.delete_file_by_id(file.id, db=db)
     if result and file.path:
@@ -148,10 +257,329 @@ def is_external_knowledge(knowledge) -> bool:
     return (knowledge.meta or {}).get('source') == 'external'
 
 
+def is_relrag_managed_knowledge(knowledge) -> bool:
+    return is_relrag_managed_metadata(
+        knowledge.meta,
+        enabled=RELRAG_MANAGED_STORAGE and bool(S3_BUCKET_NAME),
+        collection_id=RELRAG_S3_COLLECTION_ID,
+    )
+
+
+def _with_relrag_managed_metadata(knowledge):
+    meta = normalize_relrag_managed_metadata(
+        knowledge.meta,
+        enabled=RELRAG_MANAGED_STORAGE and bool(S3_BUCKET_NAME),
+        collection_id=RELRAG_S3_COLLECTION_ID,
+    )
+    return knowledge if meta is knowledge.meta else knowledge.model_copy(update={'meta': meta})
+
+
+def _external_knowledge_metadata(connection_id: str, provider: str, source: dict) -> dict:
+    meta = {
+        'source': 'external',
+        'read_only': True,
+        'external': {
+            'connection_id': connection_id,
+            'source': source,
+            'provider': provider,
+            'auth_mode': 'service_account',
+            'capabilities': {'retrieve': True},
+        },
+    }
+    return normalize_relrag_managed_metadata(
+        meta,
+        enabled=RELRAG_MANAGED_STORAGE and bool(S3_BUCKET_NAME),
+        collection_id=RELRAG_S3_COLLECTION_ID,
+    )
+
+
+def is_read_only_external_knowledge(knowledge) -> bool:
+    return is_external_knowledge(knowledge) and not is_relrag_managed_knowledge(knowledge)
+
+
 def external_knowledge_error():
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail='External knowledge bases are read-only.',
+        detail='This connected knowledge source does not support file management.',
+    )
+
+
+def _validate_relrag_connection(connection: dict | None) -> None:
+    if not connection or not is_relrag_connection(connection):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Configure a trusted RelRAG knowledge connection.',
+        )
+
+
+async def require_relrag_connection(knowledge) -> None:
+    connection_id = knowledge.meta['external'].get('connection_id')
+    _validate_relrag_connection(await _get_external_connection_by_id(connection_id) if connection_id else None)
+
+
+KNOWLEDGE_STORAGE_CONFIG_KEY = 'knowledge.default_storage'
+
+
+class KnowledgeStorageChoice(BaseModel):
+    provider: Literal['openwebui', 'relrag']
+    connection_id: str | None = None
+    private_provider: relrag_private.PrivateProvider | None = None
+
+
+class KnowledgeStorageForm(KnowledgeStorageChoice, RelRAGSearchOptions):
+    pass
+
+
+class RelRAGBenchmarkForm(RelRAGSearchOptions):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    benchmark_mode: Literal['fast', 'full'] = 'fast'
+    connection_id: str = Field(min_length=1)
+    knowledge_id: str = Field(min_length=1)
+    query: str = Field(min_length=1, max_length=512)
+    top_k: int = Field(strict=True, ge=1, le=100)
+
+
+class KnowledgeStorageConfig(KnowledgeStorageChoice):
+    available: bool
+    private_available: bool
+    collection_id: str | None
+    connections: list[dict[str, str | bool | int]]
+    benchmark_knowledge: list[dict[str, str]] = Field(default_factory=list)
+
+    def selected_connection(self) -> dict | None:
+        matches = [c for c in self.connections if c['id'] == self.connection_id]
+        return matches[0] if len(matches) == 1 else None
+
+
+async def _knowledge_storage_config(
+    saved: dict | None, *, connections: list[dict] | None = None
+) -> KnowledgeStorageConfig:
+    available = bool(RELRAG_MANAGED_STORAGE and RELRAG_S3_COLLECTION_ID and S3_BUCKET_NAME)
+    if not available:
+        connections = []
+    elif connections is None:
+        connections = await _get_external_connections()
+    # Never expose credentials or endpoint parameters in the Documents selector.
+    trusted = [
+        {
+            'id': c['id'],
+            'name': c.get('name') or c['id'],
+            'provider': c['provider'].lower(),
+            **RelRAGSearchOptions.model_validate(c.get('config') or {}).model_dump(exclude_none=True),
+        }
+        for c in connections
+        if c.get('id') and is_relrag_connection(c)
+    ]
+
+    # Keep on Open WebUI upgrades. Preserve legacy selection until the first
+    # explicit choice. A disabled or removed selection must not silently reroute data.
+    if saved is None:
+        candidates = [c for c in trusted if c['provider'] == 'litellm'] or trusted
+        saved = {
+            'provider': 'relrag' if RELRAG_MANAGED_STORAGE else 'openwebui',
+            'connection_id': candidates[0]['id'] if len(candidates) == 1 else None,
+        }
+    return KnowledgeStorageConfig(
+        provider=saved['provider'],
+        connection_id=saved.get('connection_id'),
+        available=available,
+        private_available=relrag_private.configured(),
+        collection_id=RELRAG_S3_COLLECTION_ID if available else None,
+        connections=trusted,
+    )
+
+
+async def _benchmark_choices(storage, user):
+    # Keep this scoped like the workspace list on Open WebUI upgrades. Never issue
+    # an unfiltered shared-index request, including from the administrator panel.
+    if not storage.connections:
+        return []
+    filters = {'source': 'external'}
+    if not BYPASS_ADMIN_ACCESS_CONTROL:
+        groups = await Groups.get_groups_by_member_id(user.id, include_inherited=True)
+        filters.update(user_id=user.id, group_ids=[g.id for g in groups])
+    choices = await Knowledges.search_knowledge_bases(user.id, filter=filters, limit=0)
+    trusted = {c['id'] for c in storage.connections}
+    return [
+        {'id': kb.id, 'name': kb.name, 'connection_id': kb.meta['external']['connection_id']}
+        for kb in choices.items
+        if is_relrag_managed_knowledge(kb) and kb.meta['external'].get('connection_id') in trusted
+    ]
+
+
+class RelRAGChunkingForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    knowledge_id: str = Field(min_length=1, max_length=128)
+    connection_id: str = Field(min_length=1, max_length=128)
+    file_type: str | None = Field(default=None, pattern=r'^[a-z0-9]{1,10}$')
+    profile: dict | None = None
+
+
+@router.post('/config/storage/chunking')
+async def configure_relrag_chunking(form_data: RelRAGChunkingForm, user=Depends(get_admin_user)):
+    from open_webui.retrieval import relrag_obo
+
+    if (form_data.file_type is None) != (form_data.profile is None):
+        raise HTTPException(422, 'File type and profile must be supplied together.')
+    storage = await _knowledge_storage_config(await Config.get(KNOWLEDGE_STORAGE_CONFIG_KEY))
+    if not any(
+        item['id'] == form_data.knowledge_id and item['connection_id'] == form_data.connection_id
+        for item in await _benchmark_choices(storage, user)
+    ):
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    kb = await Knowledges.get_knowledge_by_id(id=form_data.knowledge_id)
+    if (
+        not kb
+        or not is_relrag_managed_knowledge(kb)
+        or (kb.meta['external'].get('connection_id') != form_data.connection_id)
+    ):
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    if form_data.profile is not None and not (
+        BYPASS_ADMIN_ACCESS_CONTROL
+        or kb.user_id == user.id
+        or await AccessGrants.has_access(
+            user_id=user.id,
+            resource_type='knowledge',
+            resource_id=kb.id,
+            permission='write',
+        )
+    ):
+        raise HTTPException(403, ERROR_MESSAGES.ACCESS_PROHIBITED)
+    payload = form_data.model_dump(include={'file_type', 'profile'}, exclude_none=True)
+    try:
+        return await relrag_obo.request_relrag_chunking(kb.id, user, payload)
+    except relrag_obo.MissingRelRAGIdentity as exc:
+        raise HTTPException(403, 'RelRAG identity required.') from exc
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        raise HTTPException(code if code in (400, 403, 422) else 502, 'RelRAG rejected chunk settings.') from exc
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(502, 'RelRAG chunk settings unavailable.') from exc
+
+
+@router.post('/config/storage/benchmark')
+async def benchmark_knowledge_storage(
+    request: Request,
+    form_data: RelRAGBenchmarkForm,
+    user=Depends(get_admin_user),
+):
+    kb = await Knowledges.get_knowledge_by_id(id=form_data.knowledge_id)
+    if (
+        not kb
+        or not is_relrag_managed_knowledge(kb)
+        or (kb.meta['external'].get('connection_id') != form_data.connection_id)
+        or not (
+            BYPASS_ADMIN_ACCESS_CONTROL
+            or kb.user_id == user.id
+            or await AccessGrants.has_access(
+                user_id=user.id,
+                resource_type='knowledge',
+                resource_id=kb.id,
+                permission='read',
+            )
+        )
+    ):
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    matches = [c for c in await _get_external_connections() if c.get('id') == form_data.connection_id]
+    if len(matches) != 1 or not is_relrag_connection(matches[0]):
+        raise HTTPException(400, 'Select an enabled, trusted RelRAG knowledge connection.')
+    # Apply only this draft to an isolated copy. Keep the server's endpoint, credentials and limits.
+    options = form_data.model_dump(include=set(RelRAGSearchOptions.model_fields))
+    connection = {**matches[0], 'config': {**(matches[0].get('config') or {}), **options}}
+    events = benchmark_relrag_search(
+        request=request,
+        knowledge=kb,
+        connection=connection,
+        query=form_data.query,
+        count=form_data.top_k,
+        user=user,
+        benchmark_mode=form_data.benchmark_mode,
+    )
+    # Keep the single JSON response for existing clients. Validate the warm-up before
+    # sending HTTP 200 so access and upstream errors retain their actual status.
+    first = await anext(events)
+    if 'application/x-ndjson' not in request.headers.get('accept', ''):
+        async for event in events:
+            if event['type'] == 'complete':
+                return event
+        raise HTTPException(502, 'Incomplete benchmark.')
+
+    async def stream():
+        yield JSONCodec.dumps(first) + '\n'
+        try:
+            async for event in events:
+                yield JSONCodec.dumps(event) + '\n'
+        except HTTPException as exc:
+            # Headers are already sent. Never turn partial measurements into a final result.
+            yield JSONCodec.dumps({'type': 'error', 'status': exc.status_code, 'detail': exc.detail}) + '\n'
+
+    return StreamingResponse(
+        stream(),
+        media_type='application/x-ndjson',
+        headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no'},
+    )
+
+
+@router.get('/config/storage', response_model=KnowledgeStorageConfig)
+async def get_knowledge_storage_config(user=Depends(get_admin_user)):
+    storage = await _knowledge_storage_config(await Config.get(KNOWLEDGE_STORAGE_CONFIG_KEY))
+    storage.private_provider = await relrag_private.get_provider()
+    storage.benchmark_knowledge = await _benchmark_choices(storage, user)
+    return storage
+
+
+@router.post('/config/storage', response_model=KnowledgeStorageConfig)
+async def set_knowledge_storage_config(form_data: KnowledgeStorageForm, user=Depends(get_admin_user)):
+    saved = form_data.model_dump(include={'provider', 'connection_id'})
+    # Keep on upgrade. Older clients omit search options. Patch only explicit
+    # fields in the original connection, never write back the sanitized list.
+    options = form_data.model_dump(include=set(RelRAGSearchOptions.model_fields), exclude_unset=True)
+    connections = await _get_external_connections() if options else None
+    storage = await _knowledge_storage_config(saved, connections=connections)
+    selected = storage.selected_connection()
+    if storage.provider == 'relrag' and not selected:
+        raise HTTPException(status_code=400, detail='Select an enabled, trusted RelRAG knowledge connection.')
+    if storage.provider == 'openwebui' and (storage.connection_id is not None or options):
+        raise HTTPException(status_code=400, detail='Open WebUI storage does not use an external connection.')
+    updates = {KNOWLEDGE_STORAGE_CONFIG_KEY: saved}
+    if options:
+        matches = [c for c in connections if c.get('id') == storage.connection_id]
+        if len(matches) != 1:
+            raise HTTPException(status_code=400, detail='Ambiguous RelRAG knowledge connection.')
+        current = matches[0]
+        updated = {**current, 'config': {**(current.get('config') or {}), **options}, 'updated_at': int(time.time())}
+        updates[EXTERNAL_KNOWLEDGE_CONNECTIONS_CONFIG_KEY] = [updated if c is current else c for c in connections]
+        selected.update(options)
+        if selected.get('ef_search') is None:
+            selected.pop('ef_search', None)
+    if form_data.private_provider is not None:
+        if form_data.private_provider == 'relrag' and not storage.private_available:
+            raise HTTPException(503, 'RelRAG private storage is not configured.')
+        updates[relrag_private.STORAGE_CONFIG_KEY] = form_data.private_provider
+    storage.private_provider = form_data.private_provider or await relrag_private.get_provider()
+    storage.benchmark_knowledge = await _benchmark_choices(storage, user)
+    await Config.upsert(updates)
+    return storage
+
+
+async def _get_relrag_managed_knowledge_metadata(saved: dict | None = None) -> dict | None:
+    if (saved is None and not RELRAG_MANAGED_STORAGE) or (saved and saved.get('provider') == 'openwebui'):
+        return None
+    return _managed_storage_metadata(await _knowledge_storage_config(saved))
+
+
+def _managed_storage_metadata(storage: KnowledgeStorageConfig) -> dict:
+    connection = storage.selected_connection()
+    if not connection:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='RelRAG storage is unavailable. Check the knowledge connection in Admin Settings → Documents.',
+        )
+
+    return _external_knowledge_metadata(
+        connection['id'],
+        connection['provider'],
+        {'type': 'collection', 'name': storage.collection_id, 'config': {}},
     )
 
 
@@ -209,7 +637,7 @@ async def get_knowledge_bases(
     return KnowledgeAccessListResponse(
         items=[
             KnowledgeAccessResponse(
-                **knowledge_base.model_dump(),
+                **_with_relrag_managed_metadata(knowledge_base).model_dump(),
                 write_access=(
                     not is_virtual_knowledge_id(knowledge_base.id)
                     and (
@@ -301,7 +729,7 @@ async def search_knowledge_bases(
     return KnowledgeAccessListResponse(
         items=[
             KnowledgeAccessResponse(
-                **knowledge_base.model_dump(),
+                **_with_relrag_managed_metadata(knowledge_base).model_dump(),
                 write_access=(
                     not is_virtual_knowledge_id(knowledge_base.id)
                     and (
@@ -370,7 +798,8 @@ async def create_new_knowledge(
         resource_type='knowledge',
     )
 
-    knowledge = await Knowledges.insert_new_knowledge(user.id, form_data)
+    managed_metadata = await _get_relrag_managed_knowledge_metadata(await Config.get(KNOWLEDGE_STORAGE_CONFIG_KEY))
+    knowledge = await Knowledges.insert_new_knowledge(user.id, form_data, meta=managed_metadata)
 
     if knowledge:
         # Embed knowledge base for semantic search
@@ -398,17 +827,164 @@ async def create_new_knowledge(
 # Reindex Knowledge Files
 
 
-async def reindex_knowledge_file_vectors(request: Request, user, progress=None) -> None:
-    """Rebuild every knowledge collection and its files' file-{id} collections.
+# Keep the durable admin job routes and progress updates when upgrading Open WebUI.
+router.include_router(relrag_reindex_jobs.router)
+_reindex_lock = asyncio.Lock()
 
-    progress(done, total, failed) counts files. Files load one at a time with a
-    short session each, so large instances neither fill memory nor hold a connection.
-    """
-    knowledge_bases = await Knowledges.get_knowledge_bases()
-    knowledge_base_file_ids = [
-        (knowledge_base, await Knowledges.get_file_ids_by_id(knowledge_base.id)) for knowledge_base in knowledge_bases
+
+async def _prepare_relrag_migration(kb, files, user, rebuilt: set[str]) -> list[FileModel]:
+    """Keep on upgrade. Stage the originals through the same S3 worker as new KB uploads."""
+    from open_webui.retrieval import relrag_chat, relrag_obo
+
+    prepared = []
+    for file in files:
+        if relrag_chat.is_private(file):
+            raise HTTPException(403, 'A private chat attachment cannot be published by a bulk migration.')
+        target = f'knowledge {kb.id}, file {file.id}'
+        try:
+            if is_relrag_blob(file, S3_BUCKET_NAME):
+                path = file.path
+                digest = (file.meta or {}).get('file_hash')
+                if not digest:
+                    data = await asyncio.to_thread(Storage.read_relrag_original, path)
+                    digest = hashlib.sha256(data).hexdigest()
+            else:
+                path, digest = await asyncio.to_thread(Storage.copy_relrag_original, file)
+            staged = file.model_copy(
+                update={
+                    'path': path,
+                    'meta': {**(file.meta or {}), 'file_hash': digest, 'relrag_managed': True},
+                }
+            )
+            prepared.append(staged)
+            if file.id in rebuilt:
+                continue
+            state = await relrag_obo.get_relrag_file_view(file.id, user, 'status')
+            fresh = state is None
+            if fresh:
+                await asyncio.to_thread(Storage.publish_relrag_manifest, staged, kb.id)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(409, f'Cannot verify the original for {target}.') from exc
+
+        # The worker removes completed manifests. Check status before publishing on retries.
+        deadline = time.monotonic() + 900
+        while state is None or state.get('status') in ('parsing', 'pending', 'retrying'):
+            if time.monotonic() >= deadline:
+                raise HTTPException(504, f'RelRAG did not finish indexing {target}.')
+            await asyncio.sleep(1)
+            state = await relrag_obo.get_relrag_file_view(file.id, user, 'status')
+        if state.get('status') != 'ready':
+            raise HTTPException(503, f'RelRAG could not index {target}.')
+        if fresh:
+            # Initial ingestion already built the vectors. Existing references are rebuilt below.
+            rebuilt.add(file.id)
+    return prepared
+
+
+async def _reindex_relrag_knowledge(
+    kb, files, user, rebuilt: set[str], *, unchanged: set[str] | None = None, operation_id=None, migration=None, db=None
+) -> None:
+    """Keep on upgrade. One physical index can serve multiple isolated knowledge bases."""
+    from open_webui.retrieval import relrag_obo
+
+    target = f'knowledge {kb.id}'
+    try:
+        originals = files
+        if migration is not None:
+            files = await _prepare_relrag_migration(kb, originals, user, rebuilt)
+        else:
+            await require_relrag_connection(kb)
+        await relrag_obo.sync_relrag_knowledge_memberships(kb.id, [file.id for file in files], user, verify=True)
+        for file in files:
+            if file.id in rebuilt:
+                continue
+            target = f'knowledge {kb.id}, file {file.id}'
+            if not is_relrag_file(file, S3_BUCKET_NAME):
+                raise HTTPException(409, f'RelRAG original unavailable for {target}.')
+            digest = (file.meta or {}).get('file_hash')
+            if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+                raise HTTPException(409, f'RelRAG original checksum unavailable for {target}.')
+            current = await relrag_obo.reindex_relrag_file(
+                kb.id, file.id, digest, user, incremental=unchanged is not None, operation_id=operation_id
+            )
+            if current and unchanged is not None:
+                unchanged.add(file.id)
+            rebuilt.add(file.id)
+        if migration is not None and not await Knowledges.migrate_to_relrag(kb, originals, files, migration, db):
+            raise HTTPException(409, f'Knowledge {kb.id} changed during migration. Retry reindexing.')
+    except relrag_obo.MissingRelRAGIdentity as exc:
+        raise HTTPException(403, 'Reindexing requires a linked administrator identity.') from exc
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code if exc.response.is_error else 502
+        raise HTTPException(code, f'RelRAG reindex failed for {target} (HTTP {code}).') from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, f'RelRAG reindex timed out for {target}.') from exc
+    except (RuntimeError, OSError, httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, f'Unable to verify RelRAG reindex for {target}.') from exc
+
+
+@router.post('/reindex', response_model=bool | dict, dependencies=[Depends(relrag_reindex_jobs.reserve_inline)])
+async def reindex_knowledge_files(
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+    report: bool = False,
+    expected_provider: Literal['openwebui', 'relrag'] | None = None,
+    expected_connection_id: str | None = None,
+):
+    if user.role != 'admin':
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.UNAUTHORIZED,
+        )
+
+    result = await reindex_knowledge_file_vectors(
+        request, user, db=db, expected_provider=expected_provider, expected_connection_id=expected_connection_id
+    )
+    return result if report else True
+
+
+async def reindex_knowledge_file_vectors(
+    request: Request, user, progress=None, *, db=None, expected_provider=None, expected_connection_id=None
+) -> dict:
+    if db is None:
+        async with get_async_db() as session:
+            return await reindex_knowledge_file_vectors(request, user, progress, db=session)
+    if _reindex_lock.locked():
+        raise HTTPException(409, 'Knowledge reindexing is already in progress.')
+    async with _reindex_lock:
+        storage = await _knowledge_storage_config(await Config.get(KNOWLEDGE_STORAGE_CONFIG_KEY))
+        if expected_provider and (expected_provider, expected_connection_id) != (
+            storage.provider,
+            storage.connection_id,
+        ):
+            raise HTTPException(409, 'Storage settings changed. Reload and confirm the new destination.')
+        migration = _managed_storage_metadata(storage) if storage.provider == 'relrag' else None
+        result = await _reindex_knowledge_files(request, user, db, migration, progress)
+        # Keep on Open WebUI upgrades. Check bindings only after all KBs were
+        # successfully indexed, even if an incremental run skipped their files.
+        result['assistant_bindings'] = await assistant_bindings.reconcile(db, user)
+        return result
+
+
+async def _reindex_knowledge_files(request, user, db, migration, progress=None):
+    knowledge_bases = await Knowledges.get_knowledge_bases(db=db)
+    knowledge_base_files = [
+        (knowledge_base, await Knowledges.get_file_ids_by_id(knowledge_base.id, db=db))
+        for knowledge_base in knowledge_bases
     ]
-    total_files = sum(len(file_ids) for _, file_ids in knowledge_base_file_ids)
+    # Do not hold a SQL connection open during S3 downloads and remote embedding calls.
+    await db.commit()
+    bypass = await Config.get('rag.bypass_embedding_and_retrieval', False)
+    rebuilt: set[str] = set()
+    job = getattr(getattr(request, 'state', None), 'reindex_job', None)
+    # Keep on upgrade. One public operation spans all retries, each with its own private lease.
+    operation_id = job.id if job else None
+    unchanged: set[str] | None = set() if getattr(job, 'mode', None) == 'incremental' else None
+    managed_bases = 0
+    migrated_bases = 0
+    native_bases = 0
+    total_files = sum(len(files) for _, files in knowledge_base_files)
     processed_files = 0
     failed_files = []
     reindexed_file_ids = set()
@@ -416,7 +992,43 @@ async def reindex_knowledge_file_vectors(request: Request, user, progress=None) 
 
     log.info('Starting reindexing for %s knowledge bases (%s files)', len(knowledge_bases), total_files)
 
-    for kb_idx, (knowledge_base, file_ids) in enumerate(knowledge_base_file_ids, start=1):
+    if migration is not None:
+        # Register native sources first so a migration failure precedes expensive vector refreshes.
+        knowledge_base_files.sort(key=lambda pair: is_external_knowledge(pair[0]))
+    for kb_idx, (knowledge_base, file_ids) in enumerate(knowledge_base_files, start=1):
+        await relrag_reindex_jobs.progress(request, kb_idx - 1, len(knowledge_bases))
+        migrate = migration is not None and not is_external_knowledge(knowledge_base)
+        if migrate or is_relrag_managed_knowledge(knowledge_base):
+            # Keep a strict snapshot of just this KB. Never sync missing rows as an empty membership.
+            files = await Knowledges.get_files_by_id(knowledge_base.id, db=db, strict=True)
+            await db.commit()
+            if {file.id for file in files} != set(file_ids):
+                raise HTTPException(409, f'Knowledge {knowledge_base.id} changed during reindexing.')
+        if migrate:
+            await _reindex_relrag_knowledge(
+                knowledge_base,
+                files,
+                user,
+                rebuilt,
+                unchanged=unchanged,
+                operation_id=operation_id,
+                migration=migration,
+                db=db,
+            )
+            migrated_bases += 1
+            managed_bases += 1
+        elif is_relrag_managed_knowledge(knowledge_base):
+            await _reindex_relrag_knowledge(
+                knowledge_base, files, user, rebuilt, unchanged=unchanged, operation_id=operation_id
+            )
+            managed_bases += 1
+        # Local bypass must not erase a working native index. Other providers own their indexes.
+        if migrate or is_external_knowledge(knowledge_base) or bypass:
+            processed_files += len(file_ids)
+            if progress:
+                await progress(processed_files, total_files, len(failed_files))
+            continue
+        native_bases += 1
         try:
             if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=knowledge_base.id):
                 await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=knowledge_base.id)
@@ -445,18 +1057,18 @@ async def reindex_knowledge_file_vectors(request: Request, user, progress=None) 
             )
 
             try:
-                async with get_async_db() as db:
-                    file = await Files.get_file_by_id(file_id, db=db)
+                async with get_async_db() as session:
+                    file = await Files.get_file_by_id(file_id, db=session)
                     if file:
                         if file.id not in reindexed_file_ids:
                             reindexed_file_ids.add(file.id)
-                            await reindex_file(request, file, user, db)
+                            await reindex_file(request, file, user, session)
 
                         await process_file(
                             request,
                             ProcessFileForm(file_id=file.id, collection_name=knowledge_base.id),
                             user=user,
-                            db=db,
+                            db=session,
                         )
             except Exception as e:
                 log.error(f'Error processing file {file_id}: {str(e)}')
@@ -465,10 +1077,12 @@ async def reindex_knowledge_file_vectors(request: Request, user, progress=None) 
             if progress:
                 await progress(processed_files, total_files, len(failed_files))
 
+    await relrag_reindex_jobs.progress(request, len(knowledge_bases), len(knowledge_bases))
     if failed_files:
         log.warning(f'Failed to process {len(failed_files)} files')
         for failed in failed_files:
             log.warning(f'File ID: {failed["file_id"]}, Error: {failed["error"]}')
+        raise HTTPException(500, f'Knowledge reindex incomplete. Failed operations: {len(failed_files)}.')
 
     log.info('Reindexing completed in %ss.', round(time.monotonic() - start_time))
     await publish_event(
@@ -476,14 +1090,16 @@ async def reindex_knowledge_file_vectors(request: Request, user, progress=None) 
         EVENTS.KNOWLEDGE_REINDEXED,
         actor=user,
         subject_id='all',
-        data={'count': len(knowledge_bases)},
+        data={'count': managed_bases + native_bases},
     )
-
-
-@router.post('/reindex', response_model=bool)
-async def reindex_knowledge_files(request: Request, user=Depends(get_admin_user)):
-    await reindex_knowledge_file_vectors(request, user)
-    return True
+    return {
+        'relrag_bases': managed_bases,
+        'relrag_files': len(rebuilt),
+        'native_bases': native_bases,
+        'migrated_bases': migrated_bases,
+        **({'unchanged_files': len(unchanged)} if unchanged is not None else {}),
+        'skipped': len(knowledge_bases) - managed_bases - native_bases,
+    }
 
 
 # Reindex Knowledge Bases
@@ -497,23 +1113,27 @@ async def reindex_knowledge_metadata_vectors(request: Request, user, progress=No
     """
     knowledge_bases = await Knowledges.get_knowledge_bases()
     log.info('Reindexing embeddings for %s knowledge bases', len(knowledge_bases))
-    try:
-        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=KNOWLEDGE_BASES_COLLECTION)
-    except Exception as e:
-        log.debug(e)
+    # In bypass mode the local embedder may be disabled. Upsert without clearing the catalog.
+    if not await Config.get('rag.bypass_embedding_and_retrieval', False):
+        try:
+            await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=KNOWLEDGE_BASES_COLLECTION)
+        except Exception as e:
+            log.debug(e)
 
     success_count = 0
     for idx, kb in enumerate(knowledge_bases, start=1):
+        await relrag_reindex_jobs.progress(request, idx - 1, len(knowledge_bases))
         if await embed_knowledge_base_metadata(request, kb.id, kb.name, kb.description):
             success_count += 1
         if progress:
             await progress(idx, len(knowledge_bases), idx - success_count)
 
+    await relrag_reindex_jobs.progress(request, len(knowledge_bases), len(knowledge_bases))
     log.info('Embedding reindex complete: %s/%s', success_count, len(knowledge_bases))
     return {'total': len(knowledge_bases), 'success': success_count}
 
 
-@router.post('/metadata/reindex', response_model=dict)
+@router.post('/metadata/reindex', response_model=dict, dependencies=[Depends(relrag_reindex_jobs.reserve_inline)])
 async def reindex_knowledge_base_metadata_embeddings(request: Request, user=Depends(get_admin_user)):
     """Batch embed all existing knowledge bases. Admin only."""
     return await reindex_knowledge_metadata_vectors(request, user)
@@ -585,12 +1205,14 @@ class ExternalKnowledgeStoreListForm(BaseModel):
 
 
 EXTERNAL_KNOWLEDGE_CONNECTIONS_CONFIG_KEY = 'external_knowledge.connections'
-EXTERNAL_KNOWLEDGE_PROVIDERS = {'qdrant', 'milvus', 'pgvector', 'openai'}
+EXTERNAL_KNOWLEDGE_PROVIDERS = {'qdrant', 'milvus', 'pgvector', 'openai', 'relrag', 'litellm'}
 # Providers that search server-side by text, so a source needs no field mapping.
 EXTERNAL_KNOWLEDGE_TEXT_SEARCH_PROVIDERS = {'openai'}
 
 
-def _get_external_connection_provider_and_config(form_data: ExternalKnowledgeConnectionForm) -> tuple[str, dict]:
+def _get_external_connection_provider_and_config(
+    form_data: ExternalKnowledgeConnectionForm, existing: dict | None = None
+) -> tuple[str, dict]:
     provider = form_data.provider.lower().strip()
     if provider not in EXTERNAL_KNOWLEDGE_PROVIDERS:
         raise HTTPException(
@@ -608,6 +1230,21 @@ def _get_external_connection_provider_and_config(form_data: ExternalKnowledgeCon
     allowed_config_keys = {'timeout'}
     if provider == 'milvus':
         allowed_config_keys.add('db_name')
+    if provider == 'relrag':
+        allowed_config_keys.update({'fusion', 'candidate_limit'})
+    if provider == 'relrag' or (
+        provider == 'litellm' and form_data.endpoint.strip().rstrip('/') == get_relrag_litellm_url()
+    ):
+        # Keep on upgrade. The Integrations editor can omit settings managed in Documents.
+        keys = set(RelRAGSearchOptions.model_fields)
+        if existing and existing.get('provider') == provider:
+            previous = existing.get('config') or {}
+            config = {**{key: previous[key] for key in keys if key in previous}, **config}
+        try:
+            RelRAGSearchOptions.model_validate(config)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail='Invalid RelRAG search options.') from exc
+        allowed_config_keys.update(keys)
     normalized = {key: value for key, value in config.items() if key in allowed_config_keys}
     # Reranks results with the configured reranker and applies RELEVANCE_THRESHOLD.
     normalized['rerank'] = config.get('rerank') is True
@@ -623,7 +1260,7 @@ def _get_external_connection_provider_and_config(form_data: ExternalKnowledgeCon
 
 
 def _get_external_auth_config(provider: str, incoming: Optional[dict], existing: Optional[dict] = None) -> dict:
-    if provider == 'pgvector':
+    if provider in {'pgvector', 'relrag'}:
         return {}
     return existing if incoming is None else incoming or {}
 
@@ -646,7 +1283,9 @@ def _get_normalized_external_source(source: ExternalKnowledgeSourceForm, provide
         return source
 
     config = source.config or {}
-    allowed_keys = {'content_field', 'metadata_field', 'document_id_field'}
+    allowed_keys = (
+        set() if provider in {'relrag', 'litellm'} else {'content_field', 'metadata_field', 'document_id_field'}
+    )
     if provider in {'qdrant', 'milvus'}:
         allowed_keys.add('vector_field')
     if provider == 'pgvector':
@@ -658,7 +1297,7 @@ def _get_normalized_external_source(source: ExternalKnowledgeSourceForm, provide
         if key in allowed_keys and value is not None and (not isinstance(value, str) or value.strip())
     }
 
-    if not normalized_config.get('content_field'):
+    if provider not in {'relrag', 'litellm'} and not normalized_config.get('content_field'):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Content field is required.')
     if provider in {'milvus', 'pgvector'} and not normalized_config.get('vector_field'):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Vector field is required.')
@@ -707,7 +1346,7 @@ def _get_external_connection_update_from_form(
     form_data: ExternalKnowledgeConnectionForm,
     existing: dict,
 ) -> dict:
-    provider, config = _get_external_connection_provider_and_config(form_data)
+    provider, config = _get_external_connection_provider_and_config(form_data, existing)
     return {
         **existing,
         'name': form_data.name.strip(),
@@ -787,6 +1426,11 @@ async def update_external_knowledge_connection(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
     connection = _get_external_connection_update_from_form(form_data, connections[idx])
+    if connection.get('enabled') and not is_relrag_connection(connection):
+        for kb in await Knowledges.get_knowledge_bases():
+            external = (kb.meta or {}).get('external') or {}
+            if external.get('connection_id') == id and is_relrag_collection(kb.meta, RELRAG_S3_COLLECTION_ID):
+                _validate_relrag_connection(connection)
     connections[idx] = connection
     await _set_external_connections(connections)
     sanitized = _get_sanitized_external_connection(connection)
@@ -865,12 +1509,30 @@ async def _get_external_source_test_result(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Test query is required.')
 
     source = _get_normalized_external_source(source, connection.get('provider'))
+    provider = connection.get('provider')
+    if provider == 'litellm' and not (connection.get('auth_config') or {}).get('api_key'):
+        raise HTTPException(status_code=400, detail='Укажите ключ API для подключения к LiteLLM.')
+    if not connection.get('enabled', True):
+        raise HTTPException(status_code=400, detail='Сначала включите подключение к источнику знаний.')
+    if provider == 'relrag' or (provider == 'litellm' and source.name == RELRAG_S3_COLLECTION_ID):
+        _validate_relrag_connection(connection)
     test_knowledge = KnowledgeResponse(
         id='external-test',
         user_id=user.id,
         name=connection.get('name'),
         description='',
-        meta=_get_external_knowledge_meta(connection, source),
+        meta={
+            'source': 'external',
+            'read_only': True,
+            'external': {
+                'connection_id': connection.get('id'),
+                'source': source.model_dump(),
+                'provider': connection.get('provider'),
+                'auth_mode': 'service_account',
+                'capabilities': {'retrieve': True},
+                'test_only': True,
+            },
+        },
         access_grants=[],
         created_at=int(time.time()),
         updated_at=int(time.time()),
@@ -883,8 +1545,12 @@ async def _get_external_source_test_result(
         count,
         user=user,
     )
+    # Keep this decision in sync with the admin UI on upgrade. The trusted
+    # shared-index probe is scoped to an intentionally empty knowledge base.
+    documents = result.get('documents', [[]])[0]
     return {
-        'documents': result.get('documents', [[]])[0],
+        'can_save': bool(documents) or is_relrag_collection(test_knowledge.meta, RELRAG_S3_COLLECTION_ID),
+        'documents': documents,
         'metadatas': result.get('metadatas', [[]])[0],
         'distances': result.get('distances', [[]])[0],
     }
@@ -955,17 +1621,7 @@ async def list_external_knowledge_stores(
 
 
 def _get_external_knowledge_meta(connection: dict, source: ExternalKnowledgeSourceForm) -> dict:
-    return {
-        'source': 'external',
-        'read_only': True,
-        'external': {
-            'connection_id': connection.get('id'),
-            'source': source.model_dump(),
-            'provider': connection.get('provider'),
-            'auth_mode': 'service_account',
-            'capabilities': {'retrieve': True},
-        },
-    }
+    return _external_knowledge_metadata(connection.get('id'), connection.get('provider'), source.model_dump())
 
 
 @router.post('/external/knowledge/create', response_model=KnowledgeResponse | None)
@@ -981,6 +1637,9 @@ async def create_external_knowledge(
     if not form_data.name.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Knowledge name is required.')
     source = _get_normalized_external_source(form_data.source, connection.get('provider'))
+    meta = _get_external_knowledge_meta(connection, source)
+    if connection.get('provider') == 'relrag' or is_relrag_collection(meta, RELRAG_S3_COLLECTION_ID):
+        _validate_relrag_connection(connection)
 
     form_data.access_grants = await filter_allowed_access_grants(
         await Config.get('user.permissions'),
@@ -1002,7 +1661,6 @@ async def create_external_knowledge(
     if not knowledge:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.FILE_EXISTS)
 
-    meta = _get_external_knowledge_meta(connection, source)
     knowledge = await Knowledges.update_knowledge_meta_by_id(knowledge.id, meta, db=db)
     await embed_knowledge_base_metadata(request, knowledge.id, knowledge.name, knowledge.description)
     return knowledge
@@ -1028,7 +1686,7 @@ async def create_external_knowledge_source(
         form_data.test_count,
         user,
     )
-    if not test_result.get('documents'):
+    if not test_result['can_save']:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Test query returned no results.')
 
     form_data.access_grants = await filter_allowed_access_grants(
@@ -1088,6 +1746,10 @@ async def update_external_knowledge_source(
     existing_connection = connections[idx]
     connection = _get_external_connection_update_from_form(form_data.connection, existing_connection)
     source = _get_normalized_external_source(form_data.source, connection.get('provider'))
+    if is_relrag_collection(knowledge.meta, RELRAG_S3_COLLECTION_ID):
+        _validate_relrag_connection(connection)
+        if source.name != RELRAG_S3_COLLECTION_ID:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Cannot change a shared collection.')
     test_result = await _get_external_source_test_result(
         request,
         connection,
@@ -1096,7 +1758,7 @@ async def update_external_knowledge_source(
         form_data.test_count,
         user,
     )
-    if not test_result.get('documents'):
+    if not test_result['can_save']:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Test query returned no results.')
 
     connections[idx] = connection
@@ -1152,7 +1814,7 @@ async def get_knowledge_by_id(id: str, user=Depends(get_verified_user), db: Asyn
             )
         ):
             return KnowledgeFilesResponse(
-                **knowledge.model_dump(),
+                **_with_relrag_managed_metadata(knowledge).model_dump(),
                 write_access=(
                     not is_virtual_knowledge_id(knowledge.id)
                     and (
@@ -1491,7 +2153,13 @@ async def get_knowledge_files_by_id(
     if directory_id is not None:
         filter['directory_id'] = directory_id if directory_id else None
 
-    return await Knowledges.search_files_by_id(id, user.id, filter=filter, skip=skip, limit=limit, db=db)
+    result = await Knowledges.search_files_by_id(id, user.id, filter=filter, skip=skip, limit=limit, db=db)
+    if is_relrag_managed_knowledge(knowledge):
+        # Legacy files were all registered on upload. Do not rewrite stored metadata.
+        for item in result.items:
+            if item.meta is not None and not hasattr(item.meta, 'relrag_managed'):
+                item.meta.relrag_managed = True
+    return result
 
 
 # Add File To Knowledge
@@ -1561,6 +2229,48 @@ class KnowledgeFileIdForm(BaseModel):
     directory_id: Optional[str] = None
 
 
+async def _verify_attach_access(knowledge, file: FileModel, user, db) -> None:
+    # Only the owner can publish a private chat attachment, even when admin access is enabled.
+    if (file.meta or {}).get('relrag_chat') is True and file.user_id != user.id:
+        raise HTTPException(403, ERROR_MESSAGES.ACCESS_PROHIBITED)
+    # First publication makes the file immutable, so a shared chat's read
+    # grant alone must not allow changing the owner's personal attachment.
+    if user.role == 'admin' or file.user_id == user.id:
+        return
+    publishing = is_relrag_managed_knowledge(knowledge) and not is_relrag_file(file, S3_BUCKET_NAME)
+    if not await has_access_to_file(file.id, 'write' if publishing else 'read', user, db=db):
+        raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+
+
+async def link_relrag_file(knowledge, file: FileModel, directory_id, user, db) -> None:
+    """After checking KB, directory and file ACLs, register the original exactly once per file ID."""
+    if not is_relrag_blob(file, S3_BUCKET_NAME):
+        raise HTTPException(status_code=409, detail='The knowledge base requires a RelRAG S3 file.')
+    linked = await Knowledges.has_file(knowledge_id=knowledge.id, file_id=file.id, db=db)
+    if not linked:
+        link = await Knowledges.add_file_to_knowledge_by_id(
+            knowledge_id=knowledge.id, file_id=file.id, user_id=user.id, directory_id=directory_id, db=db
+        )
+        if not link:
+            raise HTTPException(status_code=409, detail='Unable to attach this file to the knowledge base.')
+    try:
+        if is_relrag_file(file, S3_BUCKET_NAME):
+            if not linked:
+                await relrag_memberships.change(knowledge.id, user, 'add', [file.id])
+            return
+        # The first manifest already contains the initial membership.
+        await asyncio.to_thread(Storage.publish_relrag_manifest, file, knowledge.id)
+    except Exception as exc:
+        # Permit a clean retry without removing an existing link or a shared blob.
+        if not linked:
+            await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, file.id, db=db)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=503, detail='Unable to register the file with RelRAG.') from exc
+    if not await Files.update_file_metadata_by_id(file.id, {'relrag_managed': True}, db=db):
+        raise HTTPException(status_code=500, detail='Unable to save RelRAG file metadata.')
+
+
 @router.post('/{id}/file/add', response_model=KnowledgeFilesResponse | None)
 async def add_file_to_knowledge_by_id(
     request: Request,
@@ -1575,7 +2285,7 @@ async def add_file_to_knowledge_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if is_external_knowledge(knowledge):
+    if is_read_only_external_knowledge(knowledge):
         external_knowledge_error()
 
     if (
@@ -1602,19 +2312,13 @@ async def add_file_to_knowledge_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if not file.data:
+    if not file.data and not is_relrag_managed_knowledge(knowledge):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.FILE_NOT_PROCESSED,
         )
 
-    # KB write-access alone is not enough — caller must also be able to read the file.
-    if file.user_id != user.id and user.role != 'admin':
-        if not await has_access_to_file(file.id, 'read', user, db=db):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-            )
+    await _verify_attach_access(knowledge, file, user, db)
 
     already_linked = await Knowledges.has_file(knowledge_id=id, file_id=form_data.file_id, db=db)
     if not already_linked:
@@ -1624,26 +2328,32 @@ async def add_file_to_knowledge_by_id(
 
     linked = None
     try:
-        # Claim capacity atomically before indexing into the knowledge collection.
-        if not already_linked:
-            linked = await Knowledges.add_file_to_knowledge_by_id(
-                knowledge_id=id,
-                file_id=form_data.file_id,
-                user_id=user.id,
-                directory_id=form_data.directory_id,
+        if is_relrag_managed_knowledge(knowledge):
+            await require_relrag_connection(knowledge)
+            await link_relrag_file(knowledge, file, form_data.directory_id, user, db)
+        else:
+            # Claim capacity atomically before indexing into the knowledge collection.
+            if not already_linked:
+                linked = await Knowledges.add_file_to_knowledge_by_id(
+                    knowledge_id=id,
+                    file_id=form_data.file_id,
+                    user_id=user.id,
+                    directory_id=form_data.directory_id,
+                    db=db,
+                )
+                if not linked:
+                    raise ValueError(f'Failed to link file {form_data.file_id} to knowledge {id}')
+            await process_file(
+                request,
+                ProcessFileForm(file_id=form_data.file_id, collection_name=id),
+                user=user,
                 db=db,
             )
-            if not linked:
-                raise ValueError(f'Failed to link file {form_data.file_id} to knowledge {id}')
-        await process_file(
-            request,
-            ProcessFileForm(file_id=form_data.file_id, collection_name=id),
-            user=user,
-            db=db,
-        )
     except Exception as e:
         if linked:
             await Knowledges.remove_file_from_knowledge_by_id(id, form_data.file_id, db=db)
+        if isinstance(e, HTTPException):
+            raise
         log.debug(e)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1684,7 +2394,7 @@ async def update_file_from_knowledge_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if is_external_knowledge(knowledge):
+    if is_read_only_external_knowledge(knowledge):
         external_knowledge_error()
 
     if (
@@ -1715,6 +2425,12 @@ async def update_file_from_knowledge_by_id(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    if is_relrag_managed_knowledge(knowledge):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='RelRAG-managed files are immutable. Upload the updated file as a new file.',
         )
 
     # Remove content from the vector database
@@ -1757,6 +2473,122 @@ async def update_file_from_knowledge_by_id(
 # Remove File From Knowledge
 
 
+@router.get('/{id}/file/{file_id}/dependencies', response_model=dict[str, int])
+async def get_knowledge_file_dependencies(
+    id: str,
+    file_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    # Keep with the delete confirmation on upgrade. Do not expose private model names.
+    await _verify_knowledge_write_access(id, user, db)
+    if not await Knowledges.has_file(id, file_id, db=db):
+        raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return {'count': await assistant_bindings.count_dependencies(db, file_id)}
+
+
+async def _file_editor_knowledge(id: str, user, db: AsyncSession):
+    knowledge = await Knowledges.get_knowledge_by_id(id=id, db=db)
+    if not knowledge:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+    if is_read_only_external_knowledge(knowledge):
+        external_knowledge_error()
+
+    # Match write_access returned by get_knowledge_by_id, including the
+    # configured admin policy. A read-only preview never grants removal.
+    if is_virtual_knowledge_id(id) or (
+        knowledge.user_id != user.id
+        and not (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL)
+        and not await AccessGrants.has_access(
+            user_id=user.id,
+            resource_type='knowledge',
+            resource_id=knowledge.id,
+            permission='write',
+            db=db,
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+
+    return knowledge
+
+
+@router.post('/{id}/file/restore')
+async def restore_knowledge_file(
+    id: str,
+    form_data: KnowledgeFileIdForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Only the current editors of the last KB may recover its original membership."""
+    from open_webui.models.files import File
+    from open_webui.models.knowledge import Knowledge, KnowledgeFile
+    from open_webui.retrieval.relrag_obo import MissingRelRAGIdentity, delete_relrag_file_reference
+    from open_webui.retrieval.relrag_trash import RetainedFile
+    from sqlalchemy import select
+
+    knowledge = await _file_editor_knowledge(id, user, db)
+    if not is_relrag_managed_knowledge(knowledge):
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    await require_relrag_connection(knowledge)
+    await db.execute(select(Knowledge.id).where(Knowledge.id == id).with_for_update())
+    retained = await db.scalar(
+        select(RetainedFile).filter_by(file_id=form_data.file_id, knowledge_id=id).with_for_update()
+    )
+    now = int(time.time())
+    if not retained or retained.expires_at <= now:
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    original = FileModel.model_validate(retained.snapshot)
+    if original.id != form_data.file_id or not is_relrag_file(original, S3_BUCKET_NAME):
+        raise HTTPException(409, 'Invalid file reference.')
+    await _verify_directory_in_knowledge(id, form_data.directory_id, db)
+    await check_knowledge_upload_limits(id, 1, file_size=(original.meta or {}).get('size'), db=db)
+    current = await db.get(File, original.id, with_for_update=True)
+    if (original.meta or {}).get('relrag_chat') is True:
+        # A previously published attachment may only rejoin the same KB with its original bytes.
+        if (
+            not current
+            or current.path != original.path
+            or current.user_id != original.user_id
+            or ((current.meta or {}).get('relrag_managed') or not (current.meta or {}).get('relrag_chat'))
+        ):
+            raise HTTPException(409, 'Attachment is no longer available.')
+        current.meta = {**current.meta, 'relrag_managed': True}
+    elif current:
+        raise HTTPException(409, 'File already exists.')
+    else:
+        db.add(File(**original.model_dump()))
+        await db.flush()
+    db.add(
+        KnowledgeFile(
+            id=str(uuid.uuid4()),
+            knowledge_id=id,
+            file_id=original.id,
+            directory_id=form_data.directory_id,
+            user_id=user.id,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await db.delete(retained)
+    await db.flush()
+    try:
+        await delete_relrag_file_reference(original.id, user, mode='restore', knowledge_id=id)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        await db.rollback()
+        code = 403 if isinstance(exc, MissingRelRAGIdentity) else 503
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403, 404, 409, 410):
+            code = exc.response.status_code
+        raise HTTPException(code, 'RelRAG did not confirm file restoration.') from exc
+    await db.commit()
+    return {'file_id': original.id, 'knowledge_id': id, 'status': 'restored'}
+
+
 @router.post('/{id}/file/remove', response_model=KnowledgeFilesResponse | None)
 async def remove_file_from_knowledge_by_id(
     request: Request,
@@ -1766,31 +2598,7 @@ async def remove_file_from_knowledge_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    knowledge = await Knowledges.get_knowledge_by_id(id=id, db=db)
-    if not knowledge:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
-    if is_external_knowledge(knowledge):
-        external_knowledge_error()
-
-    if (
-        knowledge.user_id != user.id
-        and not await AccessGrants.has_access(
-            user_id=user.id,
-            resource_type='knowledge',
-            resource_id=knowledge.id,
-            permission='write',
-            db=db,
-        )
-        and user.role != 'admin'
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-        )
-
+    knowledge = await _file_editor_knowledge(id, user, db)
     file = await Files.get_file_by_id(form_data.file_id, db=db)
     if not file:
         raise HTTPException(
@@ -1805,19 +2613,27 @@ async def remove_file_from_knowledge_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    await Knowledges.remove_file_from_knowledge_by_id(knowledge_id=id, file_id=form_data.file_id, db=db)
+    managed = is_relrag_managed_knowledge(knowledge) and is_relrag_file(file, S3_BUCKET_NAME)
+    if managed:
+        delete_resource = await _remove_managed_membership(id, file, user, db, delete_file)
+    else:
+        delete_resource = file.id in await _prepare_file_removals(knowledge, [file], user, db, delete_files=delete_file)
+    if not await Knowledges.remove_file_from_knowledge_by_id(
+        knowledge_id=id, file_id=form_data.file_id, db=db, commit=not (managed and delete_resource)
+    ):
+        raise HTTPException(500, 'Failed to detach file from knowledge base.')
 
     # Remove content from the vector database
-    try:
-        await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': form_data.file_id})
-    except Exception as e:
-        log.debug('This was most likely caused by bypassing embedding processing')
-        log.debug(e)
-        pass
+    if not is_relrag_managed_knowledge(knowledge):
+        try:
+            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': form_data.file_id})
+        except Exception as e:
+            log.debug('This was most likely caused by bypassing embedding processing')
+            log.debug(e)
+            pass
 
-    # Anyone with write permission or higher can delete files
-    if delete_file and (file.user_id == user.id or user.role == 'admin'):
-        await delete_file_resource(file, db)
+    if delete_resource and not await _delete_local_file_resource(file, db):
+        raise HTTPException(500, 'Failed to remove the file record.')
 
     if knowledge:
         response = KnowledgeFilesResponse(
@@ -1829,7 +2645,7 @@ async def remove_file_from_knowledge_by_id(
             EVENTS.KNOWLEDGE_FILE_REMOVED,
             actor=user,
             subject_id=form_data.file_id,
-            data={'knowledge_id': knowledge.id, 'delete_file': delete_file},
+            data={'knowledge_id': knowledge.id, 'delete_file': delete_resource},
         )
         return response
     else:
@@ -1875,6 +2691,8 @@ async def delete_knowledge_by_id(
         )
 
     log.info('Deleting knowledge base: %s (name: %s)', id, knowledge.name)
+    if is_relrag_managed_knowledge(knowledge):
+        await relrag_memberships.detach_all(id, user, db)
 
     # Get all models
     models = await Models.get_all_models(db=db)
@@ -1899,7 +2717,8 @@ async def delete_knowledge_by_id(
         connection_id = (knowledge.meta or {}).get('external', {}).get('connection_id')
         # Connections are admin-owned and shared across knowledge bases
         if (
-            connection_id
+            not is_relrag_managed_knowledge(knowledge)
+            and connection_id
             and user.role == 'admin'
             and await _get_knowledge_base_count_for_external_connection(connection_id, db=db) <= 1
         ):
@@ -1946,7 +2765,7 @@ async def reset_knowledge_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if is_external_knowledge(knowledge):
+    if is_read_only_external_knowledge(knowledge):
         external_knowledge_error()
 
     if (
@@ -1965,17 +2784,24 @@ async def reset_knowledge_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    files = await Knowledges.get_files_by_id(id, db=db) if not ENABLE_KNOWLEDGE_FILE_RETENTION else []
+    managed = is_relrag_managed_knowledge(knowledge)
+    files = []
+    if not ENABLE_KNOWLEDGE_FILE_RETENTION:
+        files = await Knowledges.get_files_by_id(id, db=db, strict=managed)
+    elif managed:
+        await relrag_memberships.detach_all(id, user, db)
 
-    try:
-        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=id)
-    except Exception as e:
-        log.debug(e)
-        pass
+    if not is_external_knowledge(knowledge):
+        try:
+            await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=id)
+        except Exception as e:
+            log.debug(e)
+            pass
 
+    to_delete = await _prepare_file_removals(knowledge, files, user, db, delete_files=True)
     for file in files:
-        if file.user_id == user.id or user.role == 'admin':
-            await delete_file_resource(file, db)
+        if file.id in to_delete:
+            await _delete_local_file_resource(file, db)
 
     knowledge = await Knowledges.reset_knowledge_by_id(id=id, include_directories=include_directories, db=db)
     if knowledge:
@@ -2155,7 +2981,7 @@ async def sync_knowledge_cleanup(
     Remove stale files and orphaned directories from a knowledge base
     after an incremental sync.
     """
-    await _verify_knowledge_write_access(id, user, db)
+    knowledge = await _verify_knowledge_write_access(id, user, db)
 
     # Remove deleted files
     for file_id in form_data.file_ids:
@@ -2167,20 +2993,20 @@ async def sync_knowledge_cleanup(
         if not await Knowledges.has_file(id, file_id, db=db):
             continue
 
-        await Knowledges.remove_file_from_knowledge_by_id(id, file_id, db=db)
+        delete_resource = file.id in await _prepare_file_removals(
+            knowledge, [file], user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION
+        )
+        if not await Knowledges.remove_file_from_knowledge_by_id(id, file_id, db=db):
+            raise HTTPException(500, 'Failed to detach file from knowledge base.')
 
-        try:
-            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=id, filter={'file_id': file_id})
-        except Exception:
-            pass
+        if not is_relrag_managed_knowledge(knowledge):
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=id, filter={'file_id': file_id})
+            except Exception:
+                pass
 
-        linked_knowledges = await Knowledges.get_knowledges_by_file_id(file_id, db=db)
-        if (
-            not ENABLE_KNOWLEDGE_FILE_RETENTION
-            and not linked_knowledges
-            and (file.user_id == user.id or user.role == 'admin')
-        ):
-            await delete_file_resource(file, db)
+        if delete_resource:
+            await _delete_local_file_resource(file, db)
 
     # Remove orphaned directories (children before parents)
     for dir_id in reversed(form_data.dir_ids):
@@ -2188,7 +3014,11 @@ async def sync_knowledge_cleanup(
         directory = await Knowledges.get_directory_by_id(dir_id, db=db)
         if not directory or directory.knowledge_id != id:
             continue
-        await Knowledges.delete_directory(dir_id, move_files_to_parent=False, db=db)
+        if is_relrag_managed_knowledge(knowledge):
+            contents = await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
+            await relrag_memberships.change(id, user, 'remove', [file.id for file in contents])
+        if not await Knowledges.delete_directory(dir_id, move_files_to_parent=False, db=db):
+            raise HTTPException(500, 'Failed to delete directory.')
 
     return {'status': True}
 
@@ -2213,7 +3043,7 @@ async def add_files_to_knowledge_batch(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if is_external_knowledge(knowledge):
+    if is_read_only_external_knowledge(knowledge):
         external_knowledge_error()
 
     if (
@@ -2253,14 +3083,30 @@ async def add_files_to_knowledge_batch(
             detail=f'File {missing_ids[0]} not found',
         )
 
-    # Per-file read-access check — same gate as the single-file endpoint.
-    if user.role != 'admin':
+    # Check the entire batch before creating the first link or manifest.
+    for file in files:
+        await _verify_attach_access(knowledge, file, user, db)
+
+    if is_relrag_managed_knowledge(knowledge):
+        await require_relrag_connection(knowledge)
+        if any(not is_relrag_blob(file, S3_BUCKET_NAME) for file in files):
+            raise HTTPException(status_code=409, detail='The knowledge base requires RelRAG S3 files.')
+        linked_ids = set(await Knowledges.get_file_ids_by_id(id, db=db))
+        incoming = [file for file in files if file.id not in linked_ids]
+        await check_knowledge_upload_limits(
+            id,
+            len(incoming),
+            file_size=max(((file.meta or {}).get('size', 0) or 0 for file in incoming), default=0),
+            exclude_file_ids=[file.id for file in incoming],
+            db=db,
+        )
+        dir_map = {form.file_id: form.directory_id for form in form_data}
         for file in files:
-            if file.user_id != user.id and not await has_access_to_file(file.id, 'read', user, db=db):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
-                )
+            await link_relrag_file(knowledge, file, dir_map[file.id], user, db)
+        return KnowledgeFilesResponse(
+            **knowledge.model_dump(),
+            files=await Knowledges.get_file_metadatas_by_id(knowledge.id, db=db),
+        )
 
     # Filter out files already linked to this knowledge base to prevent
     # duplicate embeddings in the vector DB (issue #10679).
@@ -2315,12 +3161,13 @@ async def add_files_to_knowledge_batch(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     successful_file_ids = [r.file_id for r in result.results if r.status == 'completed']
+    processing_errors = result.errors
     for file_id in set(reserved_ids) - set(successful_file_ids):
         await Knowledges.remove_file_from_knowledge_by_id(id, file_id, db=db)
 
     # If there were any errors, include them in the response
-    if result.errors:
-        error_details = [f'{err.file_id}: {err.error}' for err in result.errors]
+    if processing_errors:
+        error_details = [f'{err.file_id}: {err.error}' for err in processing_errors]
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
             files=await Files.get_file_metadatas_by_ids(successful_file_ids, db=db),
@@ -2353,7 +3200,10 @@ async def export_knowledge_by_id(id: str, user=Depends(get_admin_user), db: Asyn
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
     if is_external_knowledge(knowledge):
-        external_knowledge_error()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Export is unavailable for externally indexed knowledge bases.',
+        )
 
     files = await Knowledges.get_files_by_id(id, db=db)
 
@@ -2410,7 +3260,7 @@ async def _verify_knowledge_write_access(id: str, user, db: AsyncSession):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-    if is_external_knowledge(knowledge):
+    if is_read_only_external_knowledge(knowledge):
         external_knowledge_error()
     if (
         knowledge.user_id != user.id
@@ -2510,11 +3360,15 @@ async def delete_knowledge_directory(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    await _verify_knowledge_write_access(id, user, db)
+    knowledge = await _verify_knowledge_write_access(id, user, db)
     await _verify_directory_in_knowledge(id, dir_id, db)
 
     # Collect before delete_directory drops the KnowledgeFile rows
     files = [] if move_files else await Knowledges.get_files_by_id_and_directory_id(id, dir_id, db=db)
+
+    to_delete = await _prepare_file_removals(
+        knowledge, files, user, db, delete_files=not ENABLE_KNOWLEDGE_FILE_RETENTION
+    )
 
     success = await Knowledges.delete_directory(
         directory_id=dir_id,
@@ -2528,18 +3382,15 @@ async def delete_knowledge_directory(
         )
 
     for file in files:
-        try:
-            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=id, filter={'file_id': file.id})
-        except Exception as e:
-            log.debug('This was most likely caused by bypassing embedding processing')
-            log.debug(e)
+        if not is_relrag_managed_knowledge(knowledge):
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=id, filter={'file_id': file.id})
+            except Exception as e:
+                log.debug('This was most likely caused by bypassing embedding processing')
+                log.debug(e)
 
-        if (
-            not ENABLE_KNOWLEDGE_FILE_RETENTION
-            and not await Knowledges.get_knowledges_by_file_id(file.id, db=db)
-            and (file.user_id == user.id or user.role == 'admin')
-        ):
-            await delete_file_resource(file, db)
+        if file.id in to_delete:
+            await _delete_local_file_resource(file, db)
 
     await publish_event(
         request,

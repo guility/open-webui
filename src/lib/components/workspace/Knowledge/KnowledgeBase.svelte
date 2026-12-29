@@ -100,7 +100,9 @@
 		distances?: number[];
 	} | null = null;
 
-	$: isExternalKnowledge = knowledge?.meta?.source === 'external';
+	$: isExternalKnowledge =
+		knowledge?.meta?.source === 'external' &&
+		knowledge?.meta?.external?.capabilities?.manage_files !== true;
 
 	let browser: KnowledgeBrowser;
 	const init = async () => {
@@ -1187,4 +1189,7 @@
 			'This will remove all files and directories from this knowledge base. This action cannot be undone.'
 		)}
 	</div>
+	<p class="mt-2 text-sm text-amber-800 dark:text-amber-300">
+		{$i18n.t('Assistants may lose access to the removed files.')}
+	</p>
 </ConfirmDialog>

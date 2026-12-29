@@ -3,6 +3,10 @@
 	import { getContext, onDestroy, onMount, tick } from 'svelte';
 	import type { Readable } from 'svelte/store';
 	import { clampDocumentTargetPage } from '$lib/utils/documentPreview';
+	import { focusDocumentAnchor, verifiedParagraphIndex } from '$lib/utils/documentAnchor';
+	import { focusWordObject, markWordQuote } from '$lib/utils/wordCitation';
+	import type { SourceLocation } from '$lib/utils/sourceLocation';
+	import { findDocumentPage } from '$lib/utils/documentPageAnchor';
 
 	import Spinner from './Spinner.svelte';
 	import { wordAnchors } from '$lib/utils/comments/wordAnchors';
@@ -18,6 +22,11 @@
 	export let data: ArrayBuffer | null = null;
 	export let className = '';
 	export let targetPage: number | null = null;
+	export let targetParagraph: number | null = null;
+	export let targetTableRow: number | null = null;
+	export let selection: SourceLocation | null = null;
+	export let anchorText: string | null = null;
+	export let pageSearchTexts: string[] = [];
 	export let reviewComments: FileComment[] | null = null;
 	export let selectedComment: FileComment | null = null;
 	export let onCommentSelect: ((id: string) => void) | null = null;
@@ -158,11 +167,70 @@
 	const scrollToTargetPage = async () => {
 		if (!containerEl) return;
 		const pages = containerEl.querySelectorAll('section.docx');
-		const page = clampDocumentTargetPage(targetPage, pages.length);
+		const page =
+			clampDocumentTargetPage(targetPage, pages.length) ??
+			findDocumentPage(
+				Array.from(pages, (item) => item.textContent ?? ''),
+				pageSearchTexts
+			);
 		if (!page) return;
 
 		await tick();
 		(pages[page - 1] as HTMLElement | undefined)?.scrollIntoView({ block: 'start' });
+	};
+
+	const scrollToTargetText = async () => {
+		if (!anchorText || !containerEl) return false;
+		await tick();
+		return !!focusDocumentAnchor(containerEl, anchorText);
+	};
+
+	// RelRAG records DOCX paragraph and table-row ordinals as virtual anchors because
+	// rendered DOCX pages can reflow; use the structural index to focus the original block.
+	const findTargetBlock = (root: ParentNode) => {
+		if (!targetParagraph && !targetTableRow) return null;
+		const selector = targetParagraph ? 'p, h1, h2, h3, h4, h5, h6' : 'tr';
+		const blocks = Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+			// Match RelRAG's body-level Word paragraphs and rows on Open WebUI upgrades.
+			(element) => !element.closest('header, footer') &&
+				(targetParagraph ? !element.closest('table') : !element.parentElement?.closest('tr'))
+		);
+		const index = (targetParagraph ?? targetTableRow ?? 0) - 1;
+		const passage = String(selection?.quote ?? anchorText ?? '');
+		const match = targetParagraph && passage
+			? verifiedParagraphIndex(blocks.map((item) => item.textContent ?? ''), index, passage)
+			: index;
+		return blocks[match] ?? null;
+	};
+
+	const scrollToTargetBlock = async (root = containerEl) => {
+		if (!root) return false;
+		await tick();
+		if (selection?.type === 'docx_image' || selection?.count) {
+			focusWordObject(root, selection);
+			return true;
+		}
+		const block = findTargetBlock(root);
+		if (!block) return false;
+		if (selection?.start !== undefined) {
+			const mark = block.querySelector('mark[data-relrag-citation-target]') ?? markWordQuote(block, selection);
+			if (mark) {
+				mark.scrollIntoView({ block: 'center', inline: 'nearest' });
+				return true;
+			}
+		}
+		block.dataset.relragCitationTarget = 'true';
+		block.style.outline = '3px solid #f59e0b';
+		block.style.outlineOffset = '4px';
+		block.scrollIntoView({ block: 'center' });
+		return true;
+	};
+
+	const focusFirstTextMatch = (root: HTMLElement) => {
+		for (const text of pageSearchTexts) {
+			if (focusDocumentAnchor(root, text)) return true;
+		}
+		return !!anchorText && !!focusDocumentAnchor(root, anchorText);
 	};
 
 	const isSafeLinkTarget = (href: string) => {
@@ -232,8 +300,9 @@
 			stripUnsafeLinkTargets();
 			await tick();
 			updateFitScale();
-			await scrollToTargetPage();
-			updateCommentMarkers();
+			if (targetParagraph || targetTableRow || selection?.type === 'docx_image') await scrollToTargetBlock();
+			else if (targetPage || pageSearchTexts.length > 0) await scrollToTargetPage();
+			else if (!(await scrollToTargetText())) await scrollToTargetPage();
 		} catch (e) {
 			console.error('Error rendering DOCX preview:', e);
 			onLocationResult?.(false);
@@ -242,6 +311,8 @@
 				const { docxToHtml } = await import('$lib/utils/docxToHtml');
 				if (currentRender !== renderId) return;
 				fallbackHtml = DOMPurify.sanitize(await docxToHtml(arrayBuffer.slice(0)));
+				await tick();
+				if (!(await scrollToTargetBlock(outerContainer))) focusFirstTextMatch(outerContainer);
 			} catch (fallbackError) {
 				console.error('Error rendering DOCX fallback:', fallbackError);
 				error = true;
@@ -253,8 +324,20 @@
 
 	$: if (mounted && data !== renderedData) void renderDocx(data);
 
-	$: if (!loading && targetPage && !fallbackHtml) {
+	$: if (!loading && !targetParagraph && !targetTableRow && !pageSearchTexts.length && anchorText && !fallbackHtml) {
+		void scrollToTargetText();
+	}
+
+	$: if (!loading && !targetParagraph && !targetTableRow && (pageSearchTexts.length || anchorText) && fallbackHtml) {
+		void tick().then(() => focusFirstTextMatch(outerContainer));
+	}
+
+	$: if (!loading && (pageSearchTexts.length || (!anchorText && targetPage)) && !fallbackHtml) {
 		void scrollToTargetPage();
+	}
+
+	$: if (!loading && (targetParagraph || targetTableRow) && !fallbackHtml) {
+		void scrollToTargetBlock();
 	}
 
 	onMount(() => {

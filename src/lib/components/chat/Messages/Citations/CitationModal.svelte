@@ -7,12 +7,14 @@
 	import { settings, config } from '$lib/stores';
 	import { injectCsp } from '$lib/utils/csp';
 	import { isValidHttpUrl } from '$lib/utils';
+	import { hasCitationPreview } from '$lib/utils/citationSource';
+	import CitationPreview from './CitationPreview.svelte';
 
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import RelevanceBadge from './RelevanceBadge.svelte';
 	import Textarea from '$lib/components/common/Textarea.svelte';
 
-	const i18n = getContext('i18n');
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	const CONTENT_PREVIEW_LIMIT = 10000;
 	let expandedDocs: Set<number> = new Set();
@@ -23,6 +25,8 @@
 	export let showRelevance = true;
 
 	let mergedDocuments = [];
+	// Keep the same anchored viewer for shared/read-only pages without chat tabs.
+	$: preview = show && hasCitationPreview(citation?.metadata?.[0]);
 
 	$: if (citation) {
 		expandedDocs = new Set();
@@ -84,7 +88,9 @@
 	<div>
 		<div class=" flex justify-between dark:text-base-300 px-4.5 pt-3 pb-2">
 			<div class=" text-sm font-medium self-center flex items-center">
-				{#if citation?.source?.name}
+				{#if preview}
+					{citation.source?.name ?? $i18n.t('Citation')}
+				{:else if citation?.source?.name}
 					{@const document = mergedDocuments?.[0]}
 					{#if document?.metadata?.file_id || isValidHttpUrl(document.source?.url)}
 						<Tooltip
@@ -125,6 +131,11 @@
 			</button>
 		</div>
 
+		{#if preview}
+			<div class="h-[70vh] min-h-[22rem] w-full min-w-0 overflow-hidden px-5 pb-5">
+				<CitationPreview {citation} />
+			</div>
+		{:else}
 		<div class="flex flex-col md:flex-row w-full px-5 pb-5 md:space-x-4">
 			<div
 				class="flex flex-col w-full dark:text-base-200 overflow-y-scroll max-h-[22rem] scrollbar-thin gap-1"
@@ -237,5 +248,6 @@
 				{/each}
 			</div>
 		</div>
+		{/if}
 	</div>
 </Modal>

@@ -22,6 +22,7 @@ from open_webui.env import (
 )
 from open_webui.models.chats import Chats
 from open_webui.models.files import Files
+from open_webui.retrieval import relrag_chat
 from open_webui.retrieval.web.utils import get_ssrf_safe_session, validate_url
 from open_webui.routers.audio import convert_audio_to_wav
 from open_webui.routers.files import get_max_file_size_bytes, upload_file_handler
@@ -222,7 +223,8 @@ async def get_image_base64_from_file_id(id: str, user=None) -> Optional[str]:
     # without this check the server reads the file from disk, inlines it
     # base64 into the LLM request, and the content leaks via OCR/describe.
     # Owner, admin, and explicit read-grant holders are allowed.
-    if user is None:
+    # The image resolver must respect RelRAG attachment ownership even for admins.
+    if user is None or relrag_chat.hidden(file, user.id):
         return None
     if file.user_id != user.id and user.role != 'admin' and not await has_access_to_file(file.id, 'read', user):
         return None

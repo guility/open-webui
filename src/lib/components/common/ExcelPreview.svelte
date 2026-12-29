@@ -2,6 +2,7 @@
 	import { getContext, tick } from 'svelte';
 	import type { WorkBook } from 'xlsx';
 	import Icon from '$lib/components/chat/FileNav/Icon.svelte';
+	import { cellCoordinates } from '$lib/utils/sourceLocation';
 	import {
 		excelToTable,
 		SheetTooLargeError,
@@ -18,6 +19,7 @@
 
 	export let workbook: WorkBook;
 	export let selectedSheet = '';
+	export let targetRange: string | null = null;
 	export let rowCount = 0;
 	export let onSheetChange: ((sheet: string) => void) | null = null;
 	export let editor: ExcelWorkbookEditor | null = null;
@@ -296,6 +298,27 @@
 		cells.find(
 			(cell) => row >= cell.row && row <= cell.endRow && col >= cell.col && col <= cell.endCol
 		);
+	// Keep on Open WebUI upgrades. RelRAG citations must drive the same selection as
+	// copy and the formula bar, without sending a manual spreadsheetselection to chat.
+	function selectCitation(range: string) {
+		const [startAddress, endAddress = startAddress] = range.split(':');
+		const start = cellCoordinates(startAddress);
+		const end = cellCoordinates(endAddress);
+		if (!start || !end) return false;
+		const first = at(start.row - 1, start.column - 1);
+		const last = at(end.row - 1, end.column - 1);
+		if (!first || !last) return false;
+
+		anchor = last;
+		select(first, true, false);
+		for (const cell of viewport.querySelectorAll('td[aria-selected="true"]')) {
+			cell.setAttribute('data-relrag-range-cell', '');
+		}
+		first.element.focus({ preventScroll: true });
+		// Leave the width of the side panel available for the rest of the cited columns.
+		first.element.scrollIntoView({ block: 'center', inline: 'start' });
+		return true;
+	}
 	function setWidth(col: number, width: number) {
 		const element = viewport.querySelector<HTMLTableColElement>(`col[data-col="${col}"]`);
 		const table = viewport.querySelector('table');
@@ -625,8 +648,9 @@
 		cells = [...cells, ...added].sort((a, b) => a.row - b.row || a.col - b.col);
 	}
 
-	function grid(node: HTMLDivElement, _html: string) {
+	function grid(node: HTMLDivElement, _state: [string, string, string | null]) {
 		let generation = 0;
+		let hadCitation = false;
 		let scrollFrame = 0;
 		let scrollTop = 0,
 			scrollLeft = 0;
@@ -645,7 +669,7 @@
 			});
 		};
 		async function refresh() {
-			const sameSheet = renderedSheet === selectedSheet;
+			const sameSheet = renderedSheet === selectedSheet && !hadCitation;
 			const previousAnchor = sameSheet ? anchor?.address : '';
 			const previousFocus = sameSheet ? restoreAddress || focus?.address : '';
 			const focusGrid = !!restoreAddress || node.contains(document.activeElement);
@@ -687,9 +711,19 @@
 			formula = '';
 			matchIndex = -1;
 			for (const [col, width] of widths.get(selectedSheet) ?? []) setWidth(col, width);
-			const target = cells.find((c) => c.address === (pendingLink || previousFocus)) ?? cells[0];
-			anchor = cells.find((c) => c.address === previousAnchor) ?? null;
-			if (target) select(target, !!anchor, !!pendingLink || focusGrid);
+			if (hadCitation) {
+				for (const cell of node.querySelectorAll('[data-relrag-range-cell]')) {
+					cell.removeAttribute('data-relrag-range-cell');
+				}
+			}
+			const showCitation = !pendingLink && !!targetRange && selectCitation(targetRange);
+			if (!showCitation) {
+				const target = cells.find((c) => c.address === (pendingLink || previousFocus)) ?? cells[0];
+				anchor = cells.find((c) => c.address === previousAnchor) ?? null;
+				if (target) select(target, !!anchor, !!pendingLink || (focusGrid && !hadCitation));
+				if (target && hadCitation && focusGrid && !pendingLink) target.element.focus();
+			}
+			hadCitation = showCitation;
 			pendingLink = '';
 			restoreAddress = '';
 			renderedSheet = selectedSheet;
@@ -805,7 +839,7 @@
 	{/if}
 	<div
 		bind:this={viewport}
-		use:grid={html}
+		use:grid={[html, selectedSheet, targetRange]}
 		class="excel-viewport"
 		style:display={oversizedRange === null ? null : 'none'}
 	>
