@@ -1073,7 +1073,7 @@
 								{knowledge?.meta?.external?.provider ?? $i18n.t('Provider')}
 							</div>
 							<div class="px-2 py-1 rounded-lg bg-base-50 dark:bg-base-850">
-								{$i18n.t('Service Account')}
+								{knowledge?.meta?.external?.effective_role ?? $i18n.t('Service Account')}
 							</div>
 						</div>
 
@@ -1087,7 +1087,9 @@
 							<div>
 								<div class="text-xs text-base-500 mb-1">{$i18n.t('Auth Mode')}</div>
 								<div class="rounded-xl bg-base-50 dark:bg-base-850 px-3 py-2">
-									{$i18n.t('Admin-managed service account')}
+									{knowledge?.meta?.external?.connection_id === 'relrag-core'
+										? 'OIDC'
+										: $i18n.t('Admin-managed service account')}
 								</div>
 							</div>
 						</div>

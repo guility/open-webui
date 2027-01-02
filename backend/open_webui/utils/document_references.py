@@ -127,11 +127,16 @@ def references(job, style):
         if not info or 'reference' not in info:
             continue
         src = info['reference']
-        locator = locator_for(block, info)
-        target = location(locator)
         base = base or public_base()
-        key = f'{base}/api/v1/files/{src["id"]}/cite/{info["version"]}'
-        url = f'{key}/{locator}'
+        if core := src.get('core'):
+            key = f'{base}/citation/relrag/{core["knowledge_id"]}/{src["id"]}/{core["version_id"]}'
+            url = f'{key}/{core["element_id"]}'
+            target = f'фрагм. {core["element_id"][:12]}'
+        else:
+            locator = locator_for(block, info)
+            target = location(locator)
+            key = f'{base}/api/v1/files/{src["id"]}/cite/{info["version"]}'
+            url = f'{key}/{locator}'
         entry = entries.setdefault(key, {})
         inline, line = _format(style, src, list(entries).index(key) + 1, target, info['version'], accessed)
         items[str(index)] = {'label': inline, 'url': url}

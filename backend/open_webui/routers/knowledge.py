@@ -42,6 +42,7 @@ from open_webui.models.knowledge import (
 )
 from open_webui.models.models import ModelForm, Models
 from open_webui.retrieval import assistant_bindings, relrag_memberships, relrag_private, relrag_reindex_jobs
+from open_webui.retrieval import relrag_compatible as core
 from open_webui.retrieval.external import (
     benchmark_relrag_search,
     get_vector_store_ids,
@@ -60,6 +61,7 @@ from open_webui.retrieval.relrag_managed import (
     normalize_relrag_managed_metadata,
 )
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
+from open_webui.routers import relrag_compatible
 from open_webui.routers.retrieval import (
     BatchProcessFilesForm,
     ProcessFileForm,
@@ -847,6 +849,7 @@ async def create_new_knowledge(
 
 # Keep the durable admin job routes and progress updates when upgrading Open WebUI.
 router.include_router(relrag_reindex_jobs.router)
+router.include_router(relrag_compatible.router, prefix='/relrag')
 _reindex_lock = asyncio.Lock()
 
 
@@ -1598,6 +1601,22 @@ async def test_external_knowledge_source(
     )
 
 
+@router.post('/external/connections/relrag-core/retrieve-test', response_model=dict)
+async def test_compatible_knowledge_retrieval(
+    request: Request, form_data: ExternalKnowledgeRetrieveTestForm, response: Response,
+    user=Depends(get_verified_user),
+):
+    # The source name is the KB identifier. Never accept a connection or a collection URL from the form.
+    response.headers['Cache-Control'] = 'private, no-store'
+    if not form_data.source or not form_data.query.strip() or not 1 <= form_data.count <= 100:
+        raise HTTPException(400, 'Invalid query.')
+    entry = await core.lookup(core.PREFIX + form_data.source.name, user)
+    if not entry:
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    results = await retrieve_external_knowledge(request, entry, [form_data.query], form_data.count, user)
+    return {key: batch[0] for key, batch in results.items()}
+
+
 @router.post('/external/connections/{id}/retrieve-test', response_model=dict)
 async def test_external_knowledge_retrieval(
     request: Request,
@@ -1817,6 +1836,11 @@ class KnowledgeFilesResponse(KnowledgeResponse):
 
 @router.get('/{id}', response_model=KnowledgeFilesResponse | None)
 async def get_knowledge_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    if id.startswith(core.PREFIX):
+        entry = await core.lookup(id, user)
+        if not entry:
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+        return KnowledgeFilesResponse(**entry.model_dump(), write_access=False)
     knowledge = await Knowledges.get_knowledge_by_id(id=id, db=db)
 
     if knowledge:

@@ -5,6 +5,7 @@
 	import FileViewer from '$lib/components/workspace/Knowledge/KnowledgeBase/FileViewer.svelte';
 	import type { KnowledgeFile } from '$lib/components/workspace/Knowledge/KnowledgeBase/types';
 	import Spinner from '$lib/components/common/Spinner.svelte';
+	import VersionedCitation from './VersionedCitation.svelte';
 
 	let {
 		citation = null,
@@ -24,7 +25,11 @@
 	data-testid={preview ? 'citation-preview' : 'attachment-preview'}
 	data-citation-key={preview?.key}
 >
-	{#if preview}
+	{#if source?.metadata?.[0]?.citation !== undefined}
+		{#key source}
+			<VersionedCitation metadata={source.metadata[0]} />
+		{/key}
+	{:else if preview}
 		{#if preview.invalidLocation}
 			<p role="status" class="px-3 py-2 text-sm dark:text-gray-300">
 				Координаты цитаты повреждены. Документ открыт без выделения.

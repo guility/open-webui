@@ -308,6 +308,77 @@ async def test_chat_object_catalog_reuses_saved_outputs_without_exposing_other_c
 
 
 @pytest.mark.asyncio
+async def test_compatible_element_copies_only_live_text_and_links_native_docx(chat, monkeypatch):
+    import httpx
+    from docx import Document
+    from open_webui import config
+    from open_webui.models.chats import Chats
+    from open_webui.retrieval import relrag_compatible, relrag_obo
+
+    monkeypatch.setattr(config, 'RELRAG_COMPATIBLE_API', True)
+    monkeypatch.setattr(config, 'RELRAG_API_URL', 'http://gateway/relrag')
+    monkeypatch.setattr(config, 'RELRAG_PASSTHROUGH_API_KEY', 'gateway-token')
+    monkeypatch.setattr(relrag_obo, 'get_openwebui_relrag_principal', lambda user: user.id)
+    monkeypatch.setattr(relrag_obo, 'issue_openwebui_obo_assertion', lambda subject: 'signed-' + subject)
+    location = {'type': 'text_block', 'version': 1, 'block': 2, 'quote': 'FORGED_CHAT'}
+    citation = {
+        'knowledge_id': 'k',
+        'file_id': 'f',
+        'version_id': 'v',
+        'element_id': 'e',
+        'href': '/v1/knowledge-bases/k/files/f/versions/v/elements/e',
+        'location': location,
+    }
+    meta = {'knowledge_id': 'k', 'file_id': 'f', 'location': location, 'citation': citation}
+    message = {'role': 'assistant', 'sources': [{'metadata': [meta], 'document': ['FORGED_CHAT']}]}
+    history = {'currentId': 'm', 'messages': {'m': message}}
+    live = {'citation': citation, 'bibliography': {'title': 'Notes.txt'}, 'text': 'LIVE_SELECTED_TEXT'}
+    status = 200
+    calls = []
+
+    async def accessible(cid, uid):
+        if (cid, uid) == ('chat1', 'owner'):
+            return SimpleNamespace(chat={'history': history})
+
+    async def gateway(request):
+        calls.append(request.url.path)
+        assert request.headers['x-pass-x-relrag-obo'] == 'signed-owner'
+        return httpx.Response(status, json=live)
+
+    monkeypatch.setattr(Chats, 'get_chat_by_id_and_user_id', accessible)
+    monkeypatch.setattr(
+        relrag_compatible, 'gateway_client', lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(gateway))
+    )
+    info = await chat.call(builtin.list_document_elements, source='chat', __chat_id__='chat1')
+    assert 'FORGED_CHAT' not in str(info) and 'LIVE_SELECTED_TEXT' not in str(info)
+    item = info['elements'][0]
+    assert item['source'].startswith('relrag:') and item['version'] == 'v'
+    block = {key: item[key] for key in ('source', 'element', 'version')}
+    _, result = await chat.make('docx', [block], __chat_id__='chat1')
+    assert calls == ['/relrag' + citation['href']]
+    assert len(chat.records) == 1
+    assert Document(result.path).paragraphs[0].text == 'LIVE_SELECTED_TEXT'
+    with zipfile.ZipFile(result.path) as archive:
+        assert b'FORGED_CHAT' not in archive.read('word/document.xml')
+        links = archive.read('word/_rels/document.xml.rels')
+        assert b'https://example.test/open-webui/citation/relrag/k/f/v/e' in links
+    args = dict(format='docx', title='Report', __chat_id__='chat1')
+    assert 'error' in await chat.call(builtin.create_document, {**OWNER, 'id': 'other'}, blocks=[block], **args)
+    assert 'error' in await chat.call(builtin.create_document, blocks=[{**block, 'start': 1}], **args)
+    assert 'error' in await chat.call(builtin.create_document, blocks=[{'source': block['source']}], **args)
+    assert 'error' in await chat.call(builtin.create_document, blocks=[{**block, 'version': 'wrong'}], **args)
+    status = 403
+    assert 'error' in await chat.call(builtin.create_document, blocks=[block], **args)
+    status = 200
+    live['citation'] = {**citation, 'version_id': 'changed'}
+    assert 'error' in await chat.call(builtin.create_document, blocks=[block], **args)
+    meta['citation'] = {**citation, 'href': 'https://example.invalid'}
+    before = len(calls)
+    assert 'error' in await chat.call(builtin.create_document, blocks=[block], **args)
+    assert len(calls) == before and len(chat.records) == 1
+
+
+@pytest.mark.asyncio
 async def test_click_exact_relrag_quote_rechecks_reader_and_version(chat, monkeypatch):
     import httpx
     from bs4 import BeautifulSoup

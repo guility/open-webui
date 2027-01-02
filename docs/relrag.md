@@ -5,7 +5,70 @@ The two programs are distributed separately under their respective licenses.
 This fork keeps Open WebUI's license, branding and default storage. Test new
 settings against an isolated database and dedicated buckets first.
 
-## Configure the adapter
+## Independent knowledge bases
+
+Set `RELRAG_COMPATIBLE_API=true` on the server to opt in to the RelRAG
+Compatible API 0.2.0-draft catalogue. Use the trusted gateway root in
+`RELRAG_API_URL` and set `RELRAG_PASSTHROUGH_API_KEY`,
+`RELRAG_OBO_OAUTH_PROVIDER` and `RELRAG_OBO_HMAC_SECRET` server-side.
+For Vector Store search set `RELRAG_LITELLM_URL` to the same root with
+`/v1` appended. Leave it unset for native search. The gateway must pass
+through both the signed identity and conditional headers and disable caching.
+The interface requires no object storage credentials for these bases.
+
+Open **Workspace → Knowledge** as a linked user. Entries from the live
+catalogue have IDs beginning with `ext:relrag-core:`. They can be selected
+in chat and tested using **Test Query**. Opening a saved citation checks
+the exact version and element, then displays the original in the standard
+viewer. The browser rechecks the reference periodically and before download.
+Closing the connection in Open WebUI leaves the upstream catalogue intact.
+
+To quote a saved search result, call `list_document_elements(source="chat")`
+and pass the returned `relrag:` source, element and version to
+`create_document`. This copies only that element's indexed text. Open WebUI
+checks the current chat branch, rereads the exact element with the caller's
+identity and inserts a link and bibliography in the target format.
+Core handles do not require character offsets or a copy of the original.
+Set `WEBUI_URL` to the public origin, optionally with a single path prefix,
+so readers can follow the links in downloaded documents.
+
+The authenticated API at `/api/v1/knowledge/relrag/v1` mirrors the Core
+knowledge-base operations, including upload, operation batches, permission
+management, versioned downloads, retention and restore. The workspace
+exposes these entries as read-only external sources. Management uses the
+API. Use the service's returned role, ETags and operation IDs. JSON request
+bodies have a 256 KiB limit. Stream uploads as multipart with two named parts,
+`metadata` (JSON with filename `metadata.json`) and `file` (original bytes).
+No user-supplied URL, service key or delegation header is forwarded.
+
+### Check the browser path
+
+Use a disposable, network-isolated test stack. The Playwright test creates
+data in the configured stack. It expects a loopback Nginx origin with
+`/open-webui/` for OIDC and API access, the public SPA at the same origin's
+root and the local Keycloak realm behind that proxy. Enable OIDC signup
+and grant the first account workspace access and the second account the user
+role. The two synthetic accounts in the private realm import must have
+stable IDs, emails under `example.test`,
+and test-only passwords. Do not commit the import. Both accounts must have
+completed any required profile actions before starting the test.
+
+Run the following from a test runner with Playwright 1.64.1, its Chromium
+binary and the same loopback network as the proxy. Set `RELRAG_E2E_URL` to
+the local entry point, for example `http://127.0.0.1:8080/open-webui`, and
+`RELRAG_E2E_REALM` to the private realm import file.
+
+```sh
+node tests/e2e/relrag-compatible.cjs
+```
+
+The test uses two fresh browser contexts and the authenticated Open WebUI
+API. A synthetic assistant message contains real retrieval metadata. The
+test opens its citation in the chat viewer and via a bibliography link,
+verifies the highlighted block and downloaded bytes, revokes access and
+checks both already open tabs.
+
+## Configure the legacy adapter
 
 1. Back up the database and versioned objects. Apply the RelRAG schema through
    migration 021 and start its API and S3 worker. Upgrade the Open WebUI database

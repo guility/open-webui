@@ -459,7 +459,9 @@ class KnowledgeTable:
             ):
                 from open_webui.retrieval.external import list_virtual_knowledge
 
-                virtual = await list_virtual_knowledge(filter.get('user_id'), filter.get('query'))
+                virtual = await list_virtual_knowledge(
+                    filter.get('user_id'), filter.get('query'), acting_user_id=user_id
+                )
                 knowledge_bases.extend(
                     KnowledgeUserModel.model_validate({**item.model_dump(), 'file_count': 0}) for item in virtual
                 )

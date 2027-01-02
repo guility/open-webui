@@ -72,7 +72,39 @@ def _arguments(item):
     return args if isinstance(args, dict) else {}
 
 
+def _cited_elements(message):
+    from open_webui import config
+    from open_webui.retrieval.relrag_compatible import checked_citation
+
+    if not config.RELRAG_COMPATIBLE_API or message.get('role') != 'assistant':
+        return
+    for group in message.get('sources') or []:
+        if not isinstance(group, dict):
+            continue
+        for meta in group.get('metadata') or []:
+            if not isinstance(meta, dict) or not meta.get('citation'):
+                continue
+            try:
+                citation = checked_citation(
+                    meta['citation'], meta.get('knowledge_id'), meta.get('file_id'), meta.get('location')
+                )
+            except ValueError:
+                continue
+            handle = 'relrag:' + hashlib.sha256(citation['href'].encode()).hexdigest()
+            yield handle, meta, citation
+
+
 def _chat_items(key, message):
+    for handle, meta, citation in _cited_elements(message):
+        location = citation['location']
+        coordinates = ('type', 'page', 'slide', 'paragraph', 'row', 'block', 'sheet', 'range', 'frame')
+        yield {
+            'source': handle,
+            'element': 'indexed',
+            'version': citation['version_id'],
+            'name': str(meta.get('source_file_name') or 'RelRAG')[:160],
+            'location': {key: location[key] for key in coordinates if key in location},
+        }
     if message.get('content'):
         yield {'source': 'message:' + key, 'name': message['role'], 'characters': len(message['content'])}
     for item in message.get('files') or []:
@@ -155,6 +187,26 @@ async def _object(source, user, chat_id):
 
 class SourceChanged(ValueError):
     pass
+
+
+async def _chat_element(source, user, chat_id):
+    from open_webui.retrieval.relrag_compatible import resolve_element
+
+    for message in (await _messages(user, chat_id)).values():
+        for handle, _, citation in _cited_elements(message):
+            if source != handle:
+                continue
+            live = await resolve_element(user, citation)
+            title = ' '.join(live['bibliography']['title'].split())[:200]
+            reference = {
+                'id': citation['file_id'],
+                'core': {key: citation[key] for key in ('knowledge_id', 'version_id', 'element_id')},
+                'title': title,
+                'author': '',
+                'year': '',
+            }
+            return 'element.txt', b'', live['text'], reference, None
+    raise PermissionError
 
 
 async def _resolve(source, user, files, model_knowledge, chat_id, *, citation=False):
@@ -262,6 +314,7 @@ async def list_document_elements(
     """
     List short copy references from an authorized RelRAG or chat file for create_document.
     Use source="chat" to find previously generated images, documents, messages and static visualizations.
+    For saved RelRAG chat citations use the returned source, element and version unchanged.
     Only labels and handles are returned. Do not retype content or image data.
 
     :param source: File ID, /api/v1/files/ID/content from generate_image, artifact:ID[/asset], note:ID,
@@ -313,7 +366,8 @@ async def create_document(
     :param blocks: Ordered objects like [{"heading":"Report"},{"text":"Intro"},{"rows":[["Item","Qty"],["A",2]]},
         {"slide":"Next title"},{"source":"FILE_ID","element":"image:1"}]. Use JSON numbers for numeric cells.
         To copy use source with optional element and version from list_document_elements.
-        Copy a RelRAG text or indexed quote with version, zero-based start and exclusive end. Select only the passage.
+        For relrag: chat handles copy the selected element and version as returned, without offsets.
+        For a file ID select only the passage using version, zero-based start and exclusive end.
         To cite a paraphrase without copying the source, follow the text with a source block with cite_only=true.
         Use the generate_image /api/v1/files/ID/content URL as source for pictures.
         To attach files in an EML draft use {"source":"FILE_ID","attachment":true}.
@@ -374,6 +428,8 @@ def _add_source(archive, slot, source):
         info['version'] = hashlib.sha256(bytes.fromhex(info['version']) + converted).hexdigest()
     if reference:
         info['reference'] = reference
+        if reference.get('core'):
+            info['version'] = reference['core']['version_id']
     archive.writestr(slot, raw)
     if text:
         archive.writestr(slot + '.txt', text)
@@ -385,7 +441,10 @@ async def _payload(job, user, files, model_knowledge, chat_id):
     payload = io.BytesIO()
     with zipfile.ZipFile(payload, 'w') as archive:
         for key in _source_keys(job):
-            source = await _resolve(key, user, files, model_knowledge, chat_id)
+            if key.startswith('relrag:'):
+                source = await _chat_element(key, user, chat_id)
+            else:
+                source = await _resolve(key, user, files, model_knowledge, chat_id)
             sources[key] = _add_source(archive, str(len(sources)), source)
         if 'format' in job:
             style = job['citation_style']

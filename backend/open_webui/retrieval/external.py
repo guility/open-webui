@@ -19,6 +19,7 @@ from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.knowledge import KnowledgeModel, Knowledges
+from open_webui.retrieval import relrag_compatible
 from open_webui.retrieval.relrag_citations import passage_metadata
 from open_webui.retrieval.relrag_managed import (
     RelRAGSearchOptions,
@@ -382,6 +383,18 @@ def _scoped_collection(knowledge, provider):
     return scoped
 
 
+def _passage_identity(kb, file_id, name, passage):
+    try:
+        identity = passage_metadata(kb, file_id, name, passage)
+        if 'citation' in passage:
+            identity['citation'] = relrag_compatible.checked_citation(
+                passage['citation'], kb, file_id, passage.get('location')
+            )
+        return identity
+    except ValueError:
+        raise KnowledgeSearchUnavailable(502) from None
+
+
 def _normalize_passages(body, provider, knowledge, file_names):
     direct = provider == 'relrag'
     results = body.get('results' if direct else 'data') if isinstance(body, dict) else None
@@ -425,10 +438,7 @@ def _normalize_passages(body, provider, knowledge, file_names):
         )
         if file_names is not None:
             passage = {**attributes, **result} if direct else attributes
-            try:
-                hit['metadata'].update(passage_metadata(knowledge.id, file_id, file_names[file_id], passage))
-            except ValueError:
-                raise KnowledgeSearchUnavailable(502) from None
+            hit['metadata'].update(_passage_identity(knowledge.id, file_id, file_names[file_id], passage))
         normalized.append(hit)
     return normalized
 
@@ -605,11 +615,16 @@ async def _retrieve_litellm(
     url = f'{endpoint}/vector_stores/{quote(str(vector_store_id), safe="")}/search'
     payload = {'query': query, 'max_num_results': count}
     scoped = _scoped_collection(knowledge, 'litellm')
-    # Keep on Open WebUI upgrades. Stock LiteLLM authenticates the service via
-    # Authorization and forwards X-API-Key as the RelRAG bearer on this gateway only.
     headers = {'Authorization': f'Bearer {api_key}'}
     if is_relrag_connection(connection, 'litellm'):
-        headers['X-API-Key'] = await _relrag_assertion(user, knowledge, 'litellm', file_id, folder_id)
+        assertion = await _relrag_assertion(user, knowledge, 'litellm', file_id, folder_id)
+        # Forward delegation only to the configured gateway. Keep standard
+        # Vector Store authentication for legacy connections on other routes.
+        if webui_config.RELRAG_PASSTHROUGH_API_KEY and endpoint == webui_config.RELRAG_API_URL.rstrip('/') + '/v1':
+            headers.update({'X-Pass-X-RelRAG-OBO': assertion, 'Cache-Control': 'no-cache, no-store',
+                            'X-Pass-Cache-Control': 'no-cache, no-store'})
+        else:
+            headers['X-API-Key'] = assertion
         # Keep on upgrade. Only the trusted RelRAG gateway accepts this Vector Store extension.
         options = RelRAGSearchOptions.model_validate(connection.get('config') or {})
         payload['ranking_options'] = {'relrag': options.search_payload()}
@@ -874,6 +889,13 @@ async def _get_connection_for_virtual_knowledge(id: str) -> Optional[dict]:
 
 
 async def get_virtual_knowledge(id: str) -> Optional[KnowledgeModel]:
+    if id.startswith(relrag_compatible.PREFIX):
+        if webui_config.RELRAG_COMPATIBLE_API:
+            try:
+                return relrag_compatible.virtual_kb(relrag_compatible.identifier(id))
+            except ValueError:
+                pass
+        return None
     connection = await _get_connection_for_virtual_knowledge(id)
     if not connection:
         return None
@@ -885,14 +907,30 @@ async def get_virtual_knowledge(id: str) -> Optional[KnowledgeModel]:
 async def has_virtual_knowledge_access(user_id: str, id: str, permission: str = 'read') -> bool:
     if permission != 'read':
         return False
+    if id.startswith(relrag_compatible.PREFIX):
+        from open_webui.models.users import Users
+
+        user = await Users.get_user_by_id(user_id)
+        return bool(user and await relrag_compatible.lookup(id, user))
     connection = await _get_connection_for_virtual_knowledge(id)
     return bool(connection) and await _can_read_connection(user_id, connection)
 
 
-async def list_virtual_knowledge(user_id: Optional[str] = None, query: Optional[str] = None) -> list[KnowledgeModel]:
+async def list_virtual_knowledge(
+    user_id: Optional[str] = None, query: Optional[str] = None, *, acting_user_id: Optional[str] = None
+) -> list[KnowledgeModel]:
     """Stores of every connection listing them that the user can read; no user_id means no filtering."""
     query = (query or '').lower()
     knowledge = []
+    if webui_config.RELRAG_COMPATIBLE_API and (acting_user_id or user_id):
+        from open_webui.models.users import Users
+
+        user = await Users.get_user_by_id(acting_user_id or user_id)
+        try:
+            knowledge.extend(await relrag_compatible.catalogue(user, query))
+        except (HTTPException, httpx.HTTPError, KeyError, ValueError, TypeError):
+            # Keep local results available. Never substitute another identity or a stale ACL.
+            log.warning('RelRAG catalogue unavailable for current user')
     for connection in await _get_connections_with_store_ids():
         if user_id and not await _can_read_connection(user_id, connection):
             continue
@@ -927,6 +965,25 @@ async def _rerank(request, query: str, chunks: list[dict], embedding_function, u
     ]
 
 
+async def _retrieve_core(knowledge_id, user, prompts, count, file_id):
+    # A publication can race subqueries. Discard the whole attempt and retry once.
+    for _ in range(2):
+        batches = []
+        generation = None
+        for query in prompts:
+            body, provider, entry, names = await relrag_compatible.search(knowledge_id, user, query, count, file_id)
+            if generation is not None and generation != body['generation_id']:
+                break
+            generation = body['generation_id']
+            passages = _normalize_passages(body, provider, entry, names)
+            for passage in passages:
+                passage['metadata']['generation_id'] = generation
+            batches.append(passages)
+        else:
+            return _retrieval_result(list(_merge_passages(batches, count)))
+    raise KnowledgeSearchUnavailable()
+
+
 async def retrieve_external_knowledge(
     request,
     knowledge: KnowledgeModel,
@@ -941,6 +998,9 @@ async def retrieve_external_knowledge(
     external = (knowledge.meta or {}).get('external', {})
     connection_id = external.get('connection_id')
     try:
+        if isinstance(knowledge.id, str) and knowledge.id.startswith(relrag_compatible.PREFIX):
+            prompts = dict.fromkeys(([original_query] if original_query else []) + queries)
+            return await _retrieve_core(knowledge.id, user, prompts, count, file_id)
         if not connection_id:
             raise RuntimeError('External knowledge connection is not configured')
         connection = await _get_external_connection(connection_id)
@@ -958,6 +1018,8 @@ async def retrieve_external_knowledge(
     except Exception as exc:
         # Chat otherwise interprets configuration, OIDC or transport failures as zero hits.
         if (external.get('provider') or '').lower() in ('relrag', 'litellm') or external.get('managed_storage'):
+            if isinstance(exc, httpx.HTTPError):
+                raise _search_error(exc) from None
             raise KnowledgeSearchUnavailable() from exc
         raise
 
@@ -1073,6 +1135,10 @@ async def retrieve_external_knowledge_for_connection(
         len(chunks),
     )
 
+    return _retrieval_result(chunks)
+
+
+def _retrieval_result(chunks):
     return {
         'documents': [[chunk['content'] for chunk in chunks]],
         'metadatas': [[chunk['metadata'] for chunk in chunks]],

@@ -386,10 +386,27 @@ def catalog(job, archive):
     }
 
 
+def _validate_quote(block, key, value):
+    if not key or not all(k in block for k in ('version', 'start', 'end')):
+        raise ValueError('Choose a version and explicit start and end for a RelRAG quotation')
+    if int(block['start']) == 0 and int(block['end']) == len(value):
+        raise ValueError('Choose a passage instead of the complete text')
+
+
 def select(job, archive, block):
     info = job['sources'][block['source']]
     if block.get('version', info['version']) != info['version']:
         raise ValueError('Source changed. Refresh list_document_elements.')
+    if info.get('reference', {}).get('core'):
+        # The worker received one authorized element, never the whole document.
+        if (
+            block.get('element') != 'indexed'
+            or block.get('version') != info['version']
+            or set(block) - {'source', 'version', 'element', 'cite_only'}
+        ):
+            raise ValueError('Use the exact RelRAG chat element and version without offsets')
+        yield 'text', _indexed(info, archive)
+        return
     if block.get('attachment'):
         if job['format'] != 'eml' or 'element' in block:
             raise ValueError('Use attachment only for complete files in EML')
@@ -408,10 +425,7 @@ def select(job, archive, block):
         selected = [entries[key]] if key else entries.values()
     for kind, value in selected:
         if kind == 'text' and 'reference' in info and block.get('cite_only') not in (True, 'true'):
-            if not key or not all(k in block for k in ('version', 'start', 'end')):
-                raise ValueError('Choose a version and explicit start and end for a RelRAG quotation')
-            if int(block['start']) == 0 and int(block['end']) == len(value):
-                raise ValueError('Choose a passage instead of the complete text')
+            _validate_quote(block, key, value)
         value = _slice(kind, value, key, block)
         if kind == 'svg' and job['format'] not in ('svg', 'png', 'jpg'):
             yield 'image', raster(value, vector=True)

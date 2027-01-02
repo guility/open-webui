@@ -170,6 +170,7 @@ S3_ENABLE_TAGGING = os.getenv('S3_ENABLE_TAGGING', 'false').lower() == 'true'
 
 # RelRAG-managed content-addressed S3 storage and OBO retrieval adapter
 RELRAG_MANAGED_STORAGE = os.getenv('RELRAG_MANAGED_STORAGE', 'false').lower() == 'true'
+RELRAG_COMPATIBLE_API = os.getenv('RELRAG_COMPATIBLE_API', 'false').lower() == 'true'
 # Keep on upgrade. Private indexes use the authenticated subject, never the default KB.
 RELRAG_PRIVATE_STORAGE = os.getenv('RELRAG_PRIVATE_STORAGE', 'false').lower() == 'true'
 RELRAG_S3_INGRESS_BUCKET = os.getenv('RELRAG_S3_INGRESS_BUCKET', None)

@@ -4,6 +4,7 @@ import { getSourcePage, parseSourceLocation } from './sourceLocation';
 // RelRAG numbers passages in the model context. Keep this precedence in sync
 // with get_source_context and Citations.svelte on every Open WebUI upgrade.
 type CitationSourceMetadata = {
+	citation?: unknown;
 	citation_key?: unknown;
 	file_id?: unknown;
 	source?: unknown;

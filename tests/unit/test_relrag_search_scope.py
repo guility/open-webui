@@ -216,6 +216,43 @@ async def test_search_options_keep_identity_and_kb_scope(managed, provider, opti
 
 
 @pytest.mark.asyncio
+async def test_litellm_passthrough_separates_delegation_and_service_auth(managed, monkeypatch):
+    monkeypatch.setattr(config, 'RELRAG_API_URL', GATEWAY.removesuffix('/v1'))
+    monkeypatch.setattr(config, 'RELRAG_PASSTHROUGH_API_KEY', 'file-proxy')
+    await external.retrieve_external_knowledge(None, collection(), ['query'], 5, user=USER)
+    headers = external._search_response.await_args.args[3]
+    assert headers == {
+        'Authorization': 'Bearer service',
+        'X-Pass-X-RelRAG-OBO': 'signed',
+        'Cache-Control': 'no-cache, no-store',
+        'X-Pass-Cache-Control': 'no-cache, no-store',
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('provider', ['relrag', 'litellm'])
+async def test_same_versioned_citation_survives_both_search_transports(managed, provider):
+    citation = {
+        'knowledge_id': 'kb', 'file_id': 'a', 'version_id': 'v1', 'element_id': 'e1',
+        'location': LOCATION, 'href': '/v1/knowledge-bases/kb/files/a/versions/v1/elements/e1',
+    }
+    direct = provider == 'relrag'
+    row = hit('kb', 'a', 'one', provider)
+    (row if direct else row['attributes'])['citation'] = citation
+    external._get_external_connection.return_value = connection(provider)
+    external._search_response.return_value = {'results' if direct else 'data': [row]}
+    data = await external.retrieve_external_knowledge(None, collection(provider), ['query'], 1, user=USER)
+    meta = data['metadatas'][0][0]
+    assert meta['citation'] == citation and meta['location'] == citation['location']
+    for key, wrong in [('knowledge_id', 'other'), ('file_id', 'b'), ('version_id', 'v2'),
+                       ('href', 'https://wrong.test'), ('location', {**LOCATION, 'range': 'B4'})]:
+        (row if direct else row['attributes'])['citation'] = {**citation, key: wrong}
+        with pytest.raises(external.KnowledgeSearchUnavailable) as invalid:
+            await external.retrieve_external_knowledge(None, collection(provider), ['query'], 1, user=USER)
+        assert invalid.value.status_code == 502
+
+
+@pytest.mark.asyncio
 async def test_regular_litellm_never_receives_relrag_options_or_assertion(managed):
     other = collection()
     other.meta['external']['source']['name'] = 'unrelated'
