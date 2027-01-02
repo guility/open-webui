@@ -324,7 +324,16 @@ class MemoriesTable:
                         raise ValueError(f'Memory not found: {memory_id}')
 
                     await db.delete(memory)
-                    results.append({'action': action, 'status': 'deleted', 'id': memory_id, 'user_id': memory.user_id})
+                    # Retain the scope after deletion so a folder operation cannot touch a personal index.
+                    results.append(
+                        {
+                            'action': action,
+                            'status': 'deleted',
+                            'id': memory_id,
+                            'user_id': memory.user_id,
+                            'folder_id': memory.folder_id,
+                        }
+                    )
 
                 else:
                     raise ValueError(f'Unsupported memory operation: {action}')

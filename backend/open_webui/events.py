@@ -1377,6 +1377,16 @@ async def publish_event(
             message=message,
         )
     )
+    if event_payload.event in (
+        EVENTS.KNOWLEDGE_FILE_REMOVED.name,
+        EVENTS.KNOWLEDGE_ACCESS_UPDATED.name,
+        EVENTS.KNOWLEDGE_RESET.name,
+        EVENTS.KNOWLEDGE_DELETED.name,
+        EVENTS.FILE_DELETED.name,
+    ):
+        from open_webui.socket.main import invalidate_citation_access
+
+        await invalidate_citation_access()
     await _dispatch_event(request, event_payload)
 
 

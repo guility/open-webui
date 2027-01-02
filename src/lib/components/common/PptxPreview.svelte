@@ -12,6 +12,7 @@
 	export let currentSlide = 0;
 	export let className = '';
 	export let targetPage: number | null = null;
+	export let citationBox: number[] | null = null;
 	export let itemLabel = 'Slide';
 	export let listLabel = 'Slides';
 	export let comments: FileComment[] = [];
@@ -315,6 +316,11 @@
 					draggable="false"
 					on:load={onSlideLoad}
 				/>
+				{#if citationBox && safeSlide + 1 === targetPage}
+					<span data-relrag-citation-target="true" class="absolute pointer-events-none ring-2 ring-amber-500 bg-amber-400/20"
+						style:left={citationBox[0]*100+'%'} style:top={citationBox[1]*100+'%'}
+						style:width={citationBox[2]*100+'%'} style:height={citationBox[3]*100+'%'}></span>
+				{/if}
 				{#each slideComments as comment, index (comment.id)}
 					{#if comment.location?.kind === 'slide'}
 						<button

@@ -75,6 +75,20 @@ class FileMeta(BaseModel):
 
 
 class FileModelResponse(BaseModel):
+    @model_validator(mode='wrap')
+    @classmethod
+    def protect_managed_text(cls, source, handler):
+        item = handler(source)
+        if item.data and 'content' in item.data:
+            from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID, S3_BUCKET_NAME
+            from open_webui.retrieval.relrag_managed import is_relrag_file
+
+            if getattr(item.meta, 'relrag_managed', False) or (
+                (RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(source, S3_BUCKET_NAME)
+            ):
+                item.data = {key: value for key, value in item.data.items() if key != 'content'}
+        return item
+
     id: str
     user_id: str
     hash: str | None = None

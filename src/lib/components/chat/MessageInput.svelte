@@ -1261,6 +1261,9 @@
 					metadata = {
 						language: $settings?.audio?.stt?.language
 					};
+				} else if (process && !/^(audio|video|image)\//.test(file.type)) {
+					// Keep on upgrade. Persisted chat documents opt into private RelRAG processing.
+					metadata = { purpose: 'chat' };
 				}
 
 				// During the file upload, file content is automatically extracted.
@@ -1272,6 +1275,7 @@
 					process && !isNativeMedia(file.type)
 				);
 
+				if (uploadedFile?.meta?.relrag_chat && uploadedFile.error) throw uploadedFile.error;
 				if (uploadedFile) {
 					console.log('File upload completed:', {
 						id: uploadedFile.id,

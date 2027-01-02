@@ -14,6 +14,7 @@ from open_webui.models.models import Models
 from open_webui.models.notes import NoteModel, Notes, get_note_files
 from open_webui.models.tools import Tools
 from open_webui.models.users import UserModel, Users
+from open_webui.retrieval import relrag_chat
 from open_webui.utils.access_control import has_connection_access
 from open_webui.utils.access_control.canvases import has_canvas_access
 from open_webui.utils.access_control.notes import has_note_access
@@ -74,12 +75,14 @@ async def has_access_to_file(
     NOTE: This does NOT check direct file ownership — callers should check
     file.user_id == user.id separately before calling this.
     """
-    file_owner_id = (await Files.get_owner_ids_by_file_ids([file_id], db=db)).get(file_id)
+    file = await Files.get_file_by_id(file_id, content=False, db=db)
     log.debug('Checking if user has %s access to file', access_type)
-    if not file_owner_id:
+    # Shared chats do not grant access to an owner's private RelRAG index.
+    if not file or not file.user_id or relrag_chat.hidden(file, user.id):
         return False
 
     # Direct ownership
+    file_owner_id = file.user_id
     if file_owner_id == user.id:
         return True
 
@@ -114,7 +117,6 @@ async def has_access_to_file(
     # An image on a canvas is uploaded to it: the file itself says which canvas, as only its owner can set.
     is_profile_image = False
     if access_type == 'read':
-        file = await Files.get_file_by_id(file_id, content=False, db=db)
         # A profile image reference must not grant access to other kinds of files.
         # Legacy records can hold a list as content_type.
         content_type = (file.meta or {}).get('content_type') if file else None

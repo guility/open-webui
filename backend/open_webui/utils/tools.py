@@ -107,6 +107,8 @@ from open_webui.tools.builtin import (
     manage_canvas,
     search_artifacts,
     manage_artifact,
+    create_document,
+    list_document_elements,
     write_todos,
 )
 from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
@@ -753,9 +755,15 @@ async def get_attached_knowledge(model: dict, metadata: dict, user: UserModel) -
             knowledge.append({**item, 'source': source})
             seen.add(key)
 
-    if not is_file_context_enabled(model, metadata):
+    # RelRAG: carry the collection scope into native tools after inline retrieval.
+    # Keep this on upstream upgrades. Chat file IDs are never model attachments.
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
+
+    inline = is_file_context_enabled(model, metadata)
+    if not inline or RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID:
+        allowed = ('collection',) if inline else ('collection', 'note')
         for item in metadata.get('files') or []:
-            if not isinstance(item, dict) or item.get('type') not in ('collection', 'note'):
+            if not isinstance(item, dict) or item.get('type') not in allowed:
                 continue
             key = (item.get('type'), item.get('id'))
             if not all(key) or key in seen:
@@ -779,7 +787,7 @@ async def get_attached_knowledge(model: dict, metadata: dict, user: UserModel) -
             for item in knowledge
             if item['type'] != 'file'
             or item['source'] != 'model'
-            or file_owner_ids.get(item['id']) == model.get('info', {}).get('user_id')
+            or (file_owner_ids.get(item['id']) and file_owner_ids[item['id']] == model.get('info', {}).get('user_id'))
             or await has_access_to_file(item['id'], 'read', user)
         ]
 
@@ -1059,6 +1067,12 @@ async def get_builtin_tools(
         and await has_user_permission('artifacts')
     ):
         builtin_functions.extend([search_artifacts, manage_artifact])
+        if (
+            is_builtin_tool_enabled('files')
+            and get_model_capability('file_upload')
+            and await has_user_chat_permission('file_upload')
+        ):
+            builtin_functions.extend([create_document, list_document_elements])
 
     # Channels tools - search channels and messages
     if is_builtin_tool_enabled('channels') and config.get('channels.enable') and await has_user_permission('channels'):

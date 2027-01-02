@@ -43,6 +43,7 @@ from open_webui.models.knowledge import Knowledges
 from open_webui.models.notes import Notes
 from open_webui.models.config import Config
 from open_webui.models.users import UserModel
+from open_webui.retrieval import external, relrag_chat, relrag_obo, relrag_private
 from open_webui.retrieval.loaders.base import Document
 from open_webui.retrieval.loaders.youtube import YoutubeLoader
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
@@ -1391,7 +1392,8 @@ async def filter_accessible_collections(
 ) -> set[str]:
     """
     Return only the collection names the user is allowed to access.
-    Admins bypass all checks.  For non-admins the policy is:
+    All roles reject unsafe names and retired local memory indexes.
+    For non-admins the additional policy is:
 
       - any name with characters outside [A-Za-z0-9_-] → rejected
       - file-*          → validated via has_access_to_file
@@ -1417,6 +1419,10 @@ async def filter_accessible_collections(
             getattr(user, 'id', '<unknown>'),
         )
 
+    # Keep before all bypasses on upgrade. The former local memory index may be stale.
+    memory_names = {name for name in safe_names if name.lower().replace('_', '-').startswith('user-memory-')}
+    if memory_names and await relrag_private.guard_local_memory():
+        safe_names -= memory_names
     if user.role == 'admin':
         return safe_names
 
@@ -1450,6 +1456,34 @@ def is_full_text(content: str, config: dict) -> bool:
     return 0 < len(content) <= threshold
 
 
+async def _full_knowledge_file(file, knowledge_id, user):
+    from open_webui.retrieval.relrag_citations import passage_metadata
+
+    async def window(start, end):
+        payload = await relrag_obo.get_relrag_file_view(
+            file.id, user, 'passages', window={'start': start, 'end': end, 'knowledge_id': knowledge_id}
+        )
+        if payload is None:
+            raise external.KnowledgeSearchUnavailable(404)
+        return payload.get('passages')
+
+    try:
+        content = await relrag_obo.get_relrag_indexed_text(file.id, user)
+        if content is None:
+            raise external.KnowledgeSearchUnavailable(404)
+        parts = await relrag_chat.split_full_document(content, window)
+        return {
+            'documents': [[part['content'] for part in parts]],
+            'metadatas': [
+                [{'external': True, **passage_metadata(knowledge_id, file.id, file.filename, part)} for part in parts]
+            ],
+        }
+    except external.KnowledgeSearchUnavailable:
+        raise
+    except Exception as exc:
+        raise external._search_error(exc) from None
+
+
 async def get_sources_from_items(
     request,
     items,
@@ -1463,6 +1497,8 @@ async def get_sources_from_items(
     hybrid_search,
     full_context=False,
     user: UserModel | None = None,
+    original_query: str | None = None,
+    expand_timecodes: bool = True,
 ):
     log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
 
@@ -1475,7 +1511,7 @@ async def get_sources_from_items(
     bypass_embedding_and_retrieval = context_config.get('rag.bypass_embedding_and_retrieval')
     extracted_collections = []
     query_results = []
-    folder_items = set()
+    folder_items = {}
     expanded_folders = set()
 
     items = list(items)
@@ -1490,7 +1526,9 @@ async def get_sources_from_items(
         folder = await Folders.get_folder_by_id(folder_id)
         if folder and (user.role == 'admin' or await has_folder_access(user.id, folder, 'read', db=None)):
             files = await get_owner_accessible_folder_files(folder)
-            folder_items.update((entry.get('type'), entry.get('id')) for entry in files if isinstance(entry, dict))
+            folder_items.update(
+                {(entry.get('type'), entry.get('id')): folder.id for entry in files if isinstance(entry, dict)}
+            )
             items.extend(files)
 
     for item in items:
@@ -1636,7 +1674,47 @@ async def get_sources_from_items(
                     'metadatas': [[{'url': item.get('url'), 'name': item.get('url')}]],
                 }
         elif item.get('type') == 'file':
-            if item.get('context') == 'full' or bypass_embedding_and_retrieval:
+            file_id = item.get('id')
+            file_object = await Files.get_file_by_id(file_id) if file_id else None
+            # Check server-owned metadata before the local bypass or any client-provided content.
+            private = relrag_chat.is_private(file_object)
+            # Keep on upgrade. Match the native query tool even in Slim mode
+            # where the global embedding bypass applies to local files.
+            managed, knowledge = False, None
+            if not private and (file_id or item.get('knowledge_id') or item.get('collection')):
+                managed, knowledge = await external.resolve_relrag_file_knowledge(item, file_object, user)
+            if private:
+                if not user or file_object.user_id != user.id:
+                    continue
+                query_result = await relrag_chat.retrieve(
+                    file_object,
+                    user,
+                    original_query or next(iter(queries), ''),
+                    k,
+                    full=item.get('context') == 'full',
+                    expand_timecodes=expand_timecodes,
+                )
+                item = {'type': 'file', 'id': file_id, 'name': file_object.filename}
+            elif managed:
+                if not file_object or not knowledge:
+                    continue
+                # Ignore client-supplied bodies and names for managed documents.
+                full = item.get('context') == 'full'
+                item = {'type': 'file', 'id': file_id, 'name': file_object.filename, 'knowledge_id': knowledge.id}
+                if full:
+                    item['context'] = 'full'
+                    query_result = await _full_knowledge_file(file_object, knowledge.id, user)
+                else:
+                    query_result = await retrieve_external_knowledge(
+                        request,
+                        knowledge,
+                        queries=queries,
+                        count=k,
+                        user=user,
+                        original_query=original_query,
+                        file_id=file_id,
+                    )
+            elif item.get('context') == 'full' or bypass_embedding_and_retrieval:
                 if item.get('file', {}).get('data', {}).get('content', ''):
                     # Manual Full Mode Toggle
                     # Used from chat file modal, we can assume that the file content will be available from item.get("file").get("data", {}).get("content")
@@ -1653,7 +1731,6 @@ async def get_sources_from_items(
                         ],
                     }
                 elif item.get('id'):
-                    file_object = await Files.get_file_by_id(item.get('id'))
                     if file_object and (
                         user.role == 'admin'
                         or file_object.user_id == user.id
@@ -1676,9 +1753,7 @@ async def get_sources_from_items(
                 # Chunked-retrieval fallback — verify read access before
                 # exposing the file's vector collection (same posture as the
                 # full-context branch above).
-                file_id = item.get('id')
                 if file_id:
-                    file_object = await Files.get_file_by_id(file_id)
                     if BYPASS_RETRIEVAL_ACCESS_CONTROL or (
                         file_object
                         and (
@@ -1729,6 +1804,8 @@ async def get_sources_from_items(
                         queries=queries,
                         count=k,
                         user=user,
+                        original_query=original_query,
+                        folder_id=folder_items.get(('collection', knowledge_base.id)),
                     )
                     extracted_collections.append(knowledge_base.id)
 

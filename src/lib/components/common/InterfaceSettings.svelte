@@ -15,6 +15,7 @@
 	import { getUserPosition } from '$lib/utils';
 	import { normalizeAppFontFamily, setAppFontFamily, setTextScale } from '$lib/utils/text-scale';
 	import InterfaceSettingsSection from './InterfaceSettingsSection.svelte';
+	import SettingsSelect from './SettingsSelect.svelte';
 
 	import Minus from '$lib/components/icons/Minus.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
@@ -113,6 +114,7 @@
 
 	// File
 	let defaultUploadContext: 'full' | 'focused' = 'focused';
+	let documentCitationStyle: 'gost' | 'apa' | 'ieee' = 'gost';
 
 	let showEmojiInCall = false;
 	let voiceInterruption = false;
@@ -490,6 +492,7 @@
 		showFontFamilyInput = false;
 
 		defaultUploadContext = currentSettings?.defaultUploadContext ?? 'focused';
+		documentCitationStyle = currentSettings?.documentCitationStyle ?? 'gost';
 	};
 
 	let lastSettingsValue = settingsValue;
@@ -2195,6 +2198,27 @@
 		collapsible={externalSettings}
 		configured={configuredCount('file', settingsValue)}
 	>
+		{#if !externalSettings}
+			<div>
+				<div class={settingRowClass}>
+					<label class={settingLabelClass} for="document-citation-style">
+						{$i18n.t('settings.personal.interface.documentCitationStyle.label')}
+					</label>
+					<SettingsSelect
+						id="document-citation-style"
+						bind:value={documentCitationStyle}
+						on:change={() => saveSettings({ documentCitationStyle })}
+					>
+						<option value="gost">ГОСТ Р 7.0.5</option>
+						<option value="apa">APA 7</option>
+						<option value="ieee">IEEE</option>
+					</SettingsSelect>
+				</div>
+				<p class={settingDescriptionClass}>
+					{$i18n.t('settings.personal.interface.documentCitationStyle.description')}
+				</p>
+			</div>
+		{/if}
 		<div>
 			<div class={settingRowClass}>
 				<label

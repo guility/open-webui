@@ -8,6 +8,10 @@
 	import MarkdownDocument from './MarkdownDocument.svelte';
 	import { settings, config } from '$lib/stores';
 	import { injectCsp } from '$lib/utils/csp';
+	import DOMPurify from 'dompurify';
+	import { findDocumentAnchor, findHtmlBlock, focusDocumentAnchor } from '$lib/utils/documentAnchor';
+	import { findSpreadsheetRange } from '$lib/utils/spreadsheetAnchor';
+	import { cellCoordinates, type SourceLocation } from '$lib/utils/sourceLocation';
 	import { parseCsv, sanitizeSvg } from '$lib/utils';
 	import Spinner from '../../common/Spinner.svelte';
 	import PdfPagesPreview from '../../common/PdfPagesPreview.svelte';
@@ -21,6 +25,7 @@
 
 	let pdfPagesPreviewRef: PdfPagesPreview;
 	let fileCodeEditorRef: FileCodeEditor;
+	let previewRoot: HTMLDivElement;
 	let markdownEditorRef: MarkdownFileEditor;
 
 	const i18n: any = getContext('i18n');
@@ -35,6 +40,11 @@
 	export let fileModelData: ArrayBuffer | null = null;
 	export let fileDocxData: ArrayBuffer | null = null;
 	export let fileContent: string | null = null;
+	// RelRAG coordinates are mapped to the native preview target: page, slide, cell range,
+	// or DOCX block. Carry this prop and its handlers forward when upgrading Open WebUI.
+	export let targetLocation: SourceLocation | null = null;
+	export let anchorText: string | null = null;
+	export let pageSearchTexts: string[] = [];
 	export let gitBaseContent: string | null = null;
 
 	// Machine connection for notebook execution
@@ -78,8 +88,23 @@
 	// Office preview props
 	export let excelWorkbook: import('xlsx').WorkBook | null = null;
 	export let fileOfficeSlides: string[] | null = null;
+	export let targetRange: string | null = null;
 	export let currentSlide = 0;
 	export let targetPage: number | null = null;
+	$: docxTargetParagraph =
+		targetLocation?.type === 'docx_paragraph' &&
+		typeof targetLocation.paragraph === 'number' &&
+		Number.isInteger(targetLocation.paragraph) &&
+		targetLocation.paragraph >= 1
+			? targetLocation.paragraph
+			: null;
+	$: docxTargetTableRow =
+		targetLocation?.type === 'docx_table_row' &&
+		typeof targetLocation.row === 'number' &&
+		Number.isInteger(targetLocation.row) &&
+		targetLocation.row >= 1
+			? targetLocation.row
+			: null;
 	export let selectedExcelSheet = '';
 
 	export let overlay = false;
@@ -135,6 +160,128 @@
 	$: isNotebook = getExt(selectedFile) === 'ipynb';
 	$: csvDelimiter = getExt(selectedFile) === 'tsv' ? '\t' : ',';
 	$: isPptx = getExt(selectedFile) === 'pptx';
+	$: previewTargetRange = targetRange ?? csvTargetRange;
+	$: if (
+		(anchorText || pageSearchTexts.length > 0) &&
+		!fileLoading &&
+		!showRaw &&
+		!previewTargetRange &&
+		!isHtml &&
+		fileDocxData === null &&
+		(fileContent !== null || excelWorkbook !== null)
+	) {
+		const targets = pageSearchTexts.length > 0 ? pageSearchTexts : anchorText ? [anchorText] : [];
+		void tick().then(() => {
+			for (const target of targets) {
+				if (findDocumentAnchor(previewRoot, target)) {
+					focusDocumentAnchor(previewRoot, target);
+					break;
+				}
+			}
+		});
+	}
+
+	const spreadsheetCellAddress = (index: number, row: number) => {
+		let column = index;
+		let name = '';
+		while (column >= 0) {
+			name = String.fromCharCode(65 + (column % 26)) + name;
+			column = Math.floor(column / 26) - 1;
+		}
+		return `${name}${row}`;
+	};
+
+	// Keep this RelRAG marker and its theme styles together when upgrading Open WebUI.
+	const clearSpreadsheetRange = () => {
+		for (const cell of previewRoot?.querySelectorAll('[data-relrag-range-cell]') ?? []) {
+			cell.removeAttribute('data-relrag-range-cell');
+		}
+	};
+
+	const focusSpreadsheetRange = (range: string) => {
+		if (!previewRoot) return;
+		clearSpreadsheetRange();
+
+		const [startAddress, endAddress = startAddress] = range.split(':');
+		const start = cellCoordinates(startAddress);
+		const end = cellCoordinates(endAddress);
+		if (!start || !end) return;
+
+		const cells = Array.from(previewRoot.querySelectorAll<HTMLElement>('[data-cell]'));
+		let firstCell: HTMLElement | null = null;
+		for (const cell of cells) {
+			const position = cellCoordinates(cell.dataset.cell ?? '');
+			if (
+				!position ||
+				position.row < start.row ||
+				position.row > end.row ||
+				position.column < start.column ||
+				position.column > end.column
+			)
+				continue;
+			firstCell ??= cell;
+			cell.setAttribute('data-relrag-range-cell', '');
+		}
+		firstCell?.scrollIntoView({ block: 'center', inline: 'nearest' });
+	};
+
+	// Keep on upgrade. Only CSV uses a static table. ExcelPreview owns the live selection.
+	$: if (!fileLoading && isCsv && fileContent !== null) {
+		const range = previewTargetRange;
+		void tick().then(() => (range ? focusSpreadsheetRange(range) : clearSpreadsheetRange()));
+	}
+
+	// RelRAG supplies the occurrence within the original document. Preserve the
+	// sandbox and fragment navigation when carrying this over to a new Open WebUI.
+	const getAnchoredHtml = (content: string, target: string | null, location = targetLocation) => {
+		const parsed = new DOMParser().parseFromString(content, 'text/html');
+		const targets = pageSearchTexts.length > 0 ? pageSearchTexts : target ? [target] : [];
+		let element: HTMLElement | undefined | null;
+		if (location?.type === 'flow') {
+			element = parsed.getElementById('open-webui-citation-anchor');
+		} else if (location?.type === 'text_block' && typeof location.quote === 'string') {
+			element = findHtmlBlock(
+				parsed.body, location.quote, Number(location.occurrence ?? 1), target ?? '', location.image_index
+			);
+		} else {
+			element = targets.map((text) => findDocumentAnchor(parsed.body, text)).find(Boolean);
+		}
+		if (!element) return content;
+
+		parsed.querySelectorAll('[autofocus]').forEach((node) => node.removeAttribute('autofocus'));
+		parsed.getElementById('open-webui-citation-anchor')?.removeAttribute('id');
+		element.id = 'open-webui-citation-anchor';
+		element.tabIndex = -1;
+		element.setAttribute('autofocus', '');
+		element.style.outline = '3px solid #f59e0b';
+		element.style.outlineOffset = '4px';
+		element.style.borderRadius = '3px';
+		element.style.scrollMarginBlock = '35vh';
+		if (location?.type === 'text_block' || location?.type === 'flow') {
+			element.style.setProperty('scroll-initial-target', 'nearest');
+			element.style.scrollSnapAlign = 'center';
+		}
+		return `<!doctype html>${parsed.documentElement.outerHTML}`;
+	};
+
+	// Keep on upgrade. Some embedded browsers leave blob: frames blank. Let CSS
+	// position the RelRAG quote in srcdoc without scripts or same-origin access.
+	const anchoredFrame = (node: HTMLIFrameElement, html: string) => {
+		const safe = DOMPurify.sanitize(html, { WHOLE_DOCUMENT: true, FORBID_TAGS: ['base', 'form', 'iframe'] });
+		const content = injectCsp(safe, "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'");
+		if (CSS.supports('scroll-initial-target', 'nearest')) {
+			node.srcdoc = content;
+			return;
+		}
+		// Older engines still need a fragment navigation for the initial scroll.
+		const url = URL.createObjectURL(new Blob([content], { type: 'text/html;charset=utf-8' }));
+		node.src = url + '#open-webui-citation-anchor';
+		return { destroy: () => URL.revokeObjectURL(url) };
+	};
+
+	$: rect = targetLocation?.type === 'image_region' && Array.isArray(targetLocation.rect) &&
+		targetLocation.rect.length === 4 && targetLocation.rect.every((n) => Number.isFinite(n) && n >= 0 && n <= 1)
+			? targetLocation.rect as number[] : null;
 
 	let serveUrl: string | null = null;
 	let previewError = '';
@@ -170,10 +317,18 @@
 
 	$: csvRows =
 		isCsv && fileContent
-			? parseCsv(fileContent, csvDelimiter).filter((row) => row.some((cell) => cell !== ''))
+			? // Keep physical row numbers for RelRAG citations, including empty rows.
+				parseCsv(fileContent, csvDelimiter)
 			: [];
 	$: csvHeader = csvRows.length > 0 ? csvRows[0] : [];
 	$: csvBody = csvRows.length > 1 ? csvRows.slice(1) : [];
+	$: csvTargetRange =
+		isCsv && csvRows.length > 0
+			? findSpreadsheetRange(
+					csvRows,
+					[anchorText, ...pageSearchTexts].filter(Boolean) as string[]
+				)
+			: null;
 
 	// Retired errors: keep their translations.
 	// $i18n.t('Invalid JSON')
@@ -228,10 +383,12 @@
 </script>
 
 <div
+	bind:this={previewRoot}
 	class="flex-1 {fileImageUrl !== null ||
 	svgPreview ||
 	fileVideoUrl !== null ||
 	fileDocxData !== null ||
+	excelWorkbook !== null ||
 	fileModelData !== null ||
 	filePdfData !== null ||
 	(fileOfficeSlides !== null && fileOfficeSlides.length > 0)
@@ -250,12 +407,22 @@
 			className="w-full h-full flex items-center justify-center"
 			options={{ zoomDoubleClickSpeed: 1 }}
 		>
+			{#if rect}
+				<div class="relative max-w-full max-h-full" style="width: fit-content; height: fit-content;">
+					<img src={fileImageUrl} alt={selectedFile ?? ''} draggable="false"
+						class="block max-w-full" style="max-height: 60vh; width: auto;" />
+					<span data-relrag-citation-target="true" class="absolute pointer-events-none ring-2 ring-amber-500 bg-amber-400/20"
+						style:left={rect[0]*100+'%'} style:top={rect[1]*100+'%'}
+						style:width={(rect[2]-rect[0])*100+'%'} style:height={(rect[3]-rect[1])*100+'%'}></span>
+				</div>
+			{:else}
 			<img
 				src={fileImageUrl}
 				alt={selectedFile?.split('/').pop()}
 				class="max-w-full max-h-full object-contain p-3"
 				draggable="false"
 			/>
+			{/if}
 		</PanzoomContainer>
 	{:else if fileVideoUrl !== null}
 		<div class="w-full h-full flex items-center justify-center bg-base-1000">
@@ -277,6 +444,12 @@
 			bind:currentSlide
 			{targetPage}
 			singlePage={isPptx}
+			citationRegion={targetPage && Array.isArray(targetLocation?.box)
+				? { page: targetPage, box: targetLocation.box } : null}
+			highlightQuotes={targetLocation?.type === 'pdf_page' && targetLocation.start !== undefined
+				? [{ type: 'TextQuoteSelector', exact: String(targetLocation.quote),
+					prefix: String(targetLocation.prefix), suffix: String(targetLocation.suffix),
+					page: Number(targetLocation.page) }] : null}
 			itemLabel={isPptx ? 'Slide' : 'Page'}
 			listLabel={isPptx ? 'Slides' : 'Pages'}
 			className="w-full h-full"
@@ -310,17 +483,29 @@
 	{:else if fileSqliteData !== null}
 		<SqliteView data={fileSqliteData} />
 	{:else if fileDocxData !== null}
-		<DocxPreview data={fileDocxData} {targetPage} className="w-full h-full">
+		<DocxPreview
+			data={fileDocxData}
+			{targetPage}
+			targetParagraph={docxTargetParagraph}
+			targetTableRow={docxTargetTableRow}
+			selection={targetLocation}
+			{anchorText}
+			{pageSearchTexts}
+			className="w-full h-full"
+		>
 			<slot name="toolbar" slot="toolbar" />
 		</DocxPreview>
 	{:else if excelWorkbook !== null}
-		<ExcelPreview workbook={excelWorkbook} bind:selectedSheet={selectedExcelSheet}>
-			<slot name="toolbar" slot="toolbar" />
-		</ExcelPreview>
+		<div class="office-preview h-full">
+			<ExcelPreview workbook={excelWorkbook} bind:selectedSheet={selectedExcelSheet} {targetRange}>
+				<slot name="toolbar" slot="toolbar" />
+			</ExcelPreview>
+		</div>
 	{:else if fileOfficeSlides !== null && fileOfficeSlides.length > 0}
 		<PptxPreview
 			bind:this={pptxPreviewRef}
 			slides={fileOfficeSlides}
+			citationBox={Array.isArray(targetLocation?.box) ? targetLocation.box : null}
 			bind:currentSlide
 			{targetPage}
 			className="w-full h-full"
@@ -359,12 +544,15 @@
 				class="w-full h-full border-none bg-base-0"
 				title={$i18n.t('HTML Preview')}
 			/>
+		{:else if isHtml && !showRaw && (targetLocation?.type === 'text_block' || targetLocation?.type === 'flow')}
+			<iframe use:anchoredFrame={getAnchoredHtml(fileContent, anchorText, targetLocation)}
+				sandbox="" class="w-full h-full border-none bg-white" title={$i18n.t('HTML Preview')}></iframe>
 		{:else if isHtml && !showRaw}
 			{#if overlay}
 				<div class="absolute top-0 start-0 end-0 bottom-0 z-10"></div>
 			{/if}
 			<iframe
-				srcdoc={injectCsp(fileContent, $config?.ui?.iframe_csp ?? '')}
+			srcdoc={injectCsp(getAnchoredHtml(fileContent, anchorText), $config?.ui?.iframe_csp ?? '')}
 				sandbox="{(allowScripts ?? $settings?.iframeSandboxAllowScripts ?? true)
 					? 'allow-scripts'
 					: ''}{($settings?.iframeSandboxAllowDownloads ?? true)
@@ -404,22 +592,22 @@
 				<table class="csv-table text-xs font-mono border-collapse">
 					<thead>
 						<tr>
-							<th class="csv-row-num">#</th>
-							{#each csvHeader as cell}
-								<th>{cell}</th>
+							<th class="csv-row-num">1</th>
+							{#each csvHeader as cell, columnIndex}
+								<th data-cell={spreadsheetCellAddress(columnIndex, 1)}>{cell}</th>
 							{/each}
 						</tr>
 					</thead>
 					<tbody>
 						{#each csvBody as row, i}
 							<tr>
-								<td class="csv-row-num">{i + 1}</td>
-								{#each row as cell}
-									<td>{cell}</td>
+								<td class="csv-row-num">{i + 2}</td>
+								{#each row as cell, columnIndex}
+									<td data-cell={spreadsheetCellAddress(columnIndex, i + 2)}>{cell}</td>
 								{/each}
 								<!-- Pad missing columns -->
-								{#each Array(Math.max(0, csvHeader.length - row.length)) as _}
-									<td></td>
+								{#each Array(Math.max(0, csvHeader.length - row.length)) as _, padIndex}
+									<td data-cell={spreadsheetCellAddress(row.length + padIndex, i + 2)}></td>
 								{/each}
 							</tr>
 						{/each}
@@ -525,6 +713,21 @@
 </div>
 
 <style>
+	/* Cited cells keep their contrast over striped rows, sticky headers and hover backgrounds. */
+	.office-preview :global([data-relrag-range-cell]),
+	.csv-table :global([data-relrag-range-cell]) {
+		color: #451a03 !important;
+		background-color: #fef3c7 !important;
+		background-image: none !important;
+		box-shadow: inset 0 0 0 1px #b45309;
+	}
+	:global(.dark) .office-preview :global([data-relrag-range-cell]),
+	:global(.dark) .csv-table :global([data-relrag-range-cell]) {
+		color: #fef3c7 !important;
+		background-color: #54370f !important;
+		box-shadow: inset 0 0 0 1px #fbbf24;
+	}
+
 	.csv-table {
 		font-size: 0.7rem;
 		line-height: 1.4;

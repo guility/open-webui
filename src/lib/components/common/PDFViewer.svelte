@@ -35,6 +35,7 @@
 	export let sourceComments: FileComment[] | null = null;
 	/** Text to mark on whichever rendered pages contain it, such as a cited passage. */
 	export let highlightQuotes: TextQuoteSelector[] | null = null;
+	export let citationRegion: { page: number; box: number[] } | null = null;
 	/** Called with the index of the quote under the pointer and where its mark sits, or null. */
 	export let onQuoteHover: ((index: number | null, rect: DOMRect | null) => void) | null = null;
 	export let onAnchors: ((ids: string[]) => void) | null = null;
@@ -107,6 +108,7 @@
 	let lastWidth = 0;
 	let lastHeight = 0;
 	let resizeTimer: ReturnType<typeof setTimeout>;
+	let focusedQuote: TextQuoteSelector[] | null = null;
 	const renderQuoteHighlights = () => {
 		for (const wrapper of Array.from(
 			sceneElement?.querySelectorAll<HTMLElement>('.pdf-page-wrapper') ?? []
@@ -124,11 +126,19 @@
 			});
 			const text = textIndex(wrapper);
 			highlightQuotes.forEach((quote, index) => {
+				if (quote.page && quote.page !== Number(wrapper.dataset.pageNumber)) return;
 				// A repeated quote whose context cannot tell the repeats apart is left unmarked
 				const range = rangeOf(text, quote);
 				if (range) markRange(wrapper, layer, range, String(index));
 			});
-			if (layer.hasChildNodes()) wrapper.appendChild(layer);
+			if (layer.hasChildNodes()) {
+				wrapper.appendChild(layer);
+				// The selected page's text layer may finish after the initial page scroll.
+				if (focusedQuote !== highlightQuotes && highlightQuotes.some((q) => q.page)) {
+					focusedQuote = highlightQuotes;
+					layer.firstElementChild?.scrollIntoView({ block: 'center' });
+				}
+			}
 		}
 	};
 
@@ -428,7 +438,10 @@
 		const pageWrapper = sceneElement.querySelectorAll('.pdf-page-wrapper')[page - 1] as
 			| HTMLElement
 			| undefined;
-		pageWrapper?.scrollIntoView({ block: 'start' });
+		const mark = pageWrapper?.querySelector('[data-quote], [data-relrag-citation-target]');
+		if (mark && (citationRegion?.page === page || highlightQuotes?.some((quote) => quote.page === page))) {
+			mark.scrollIntoView({ block: 'center' });
+		} else pageWrapper?.scrollIntoView({ block: 'start' });
 		activePage = page;
 		onPageChange?.(page);
 	};
@@ -584,6 +597,18 @@
 			wrapper.style.width = `${Math.round(cssScale * viewport.width)}px`;
 			wrapper.style.height = `${Math.round(cssScale * viewport.height)}px`;
 			wrapper.style.display = 'block';
+			if (citationRegion?.page === i) {
+				const [x, y, width, height] = citationRegion.box;
+				const mark = document.createElement('span');
+				mark.dataset.relragCitationTarget = 'true';
+				Object.assign(mark.style, {
+					position: 'absolute', pointerEvents: 'none', zIndex: '3',
+					outline: '3px solid #f59e0b', outlineOffset: '-3px',
+					left: x * 100 + '%', top: y * 100 + '%',
+					width: width * 100 + '%', height: height * 100 + '%'
+				});
+				wrapper.appendChild(mark);
+			}
 			// pdfjs TextLayer uses --total-scale-factor (= --scale-factor * --user-unit)
 			// to position/size text spans. We must set --scale-factor so the calc resolves.
 			wrapper.style.setProperty('--scale-factor', String(cssViewport.scale));

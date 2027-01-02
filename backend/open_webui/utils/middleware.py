@@ -52,6 +52,8 @@ from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel, Users
+from open_webui.retrieval.external import KnowledgeSearchUnavailable
+from open_webui.retrieval.relrag_citations import passage_metadata, source_location
 from open_webui.retrieval.utils import filter_source_metadata, get_app_reranking_function, get_sources_from_items
 from open_webui.routers.images import (
     CreateImageForm,
@@ -481,7 +483,7 @@ def get_citation_source_from_tool_result(
         if isinstance(tool_result, dict) and 'error' in tool_result:
             return []
 
-        if tool_name == 'view_file':
+        if tool_name in ('view_file', 'view_knowledge_file'):
             if not isinstance(tool_result, dict):
                 return []
 
@@ -489,6 +491,18 @@ def get_citation_source_from_tool_result(
             filename = file_data.get('filename', 'Unknown File')
             file_id = file_data.get('id', '')
             knowledge_name = file_data.get('knowledge_name', '')
+            if 'relrag_passages' in file_data:
+                # Preserve the exact same source numbering for native tool calls on upgrades.
+                kb = file_data.get('knowledge_id')
+                return [
+                    {
+                        'source': {'id': file_id, 'name': filename, 'type': 'file'},
+                        'document': [part['content']],
+                        'metadata': [passage_metadata(kb, file_id, filename, part)],
+                    }
+                    for part in file_data['relrag_passages']
+                    if part.get('content')
+                ]
 
             return [
                 {
@@ -546,8 +560,11 @@ def get_citation_source_from_tool_result(
                 content = chunk.get('content', '')
                 page = chunk.get('page')
 
-                # Use file_id or note_id as the key
-                key = file_id or note_id or source_name
+                passage = None
+                if chunk.get('citation_key'):
+                    source_name = chunk.get('source_file_name') or source_name
+                    passage = passage_metadata(chunk.get('knowledge_id'), file_id, source_name, chunk)
+                key = passage['source'] if passage else file_id or note_id or source_name
 
                 if key not in sources_by_file:
                     sources_by_file[key] = {
@@ -563,7 +580,8 @@ def get_citation_source_from_tool_result(
 
                 sources_by_file[key]['document'].append(content)
                 sources_by_file[key]['metadata'].append(
-                    {
+                    passage
+                    or {
                         'file_id': file_id,
                         'name': source_name,
                         'source': source_name,
@@ -640,7 +658,8 @@ def get_citation_ids(source: dict, source_ids: dict) -> list[int]:
     saved_ids = saved_ids if isinstance(saved_ids, list) else []
     citation_ids = []
     for index, (_, meta) in enumerate(zip(source.get('document', []), source.get('metadata', []))):
-        source_id = meta.get('source') or source.get('source', {}).get('id') or 'N/A'
+        # RelRAG carries its own passage anchors. Keep numbering in sync with the preview on upgrades.
+        source_id = meta.get('citation_key') or meta.get('source') or source.get('source', {}).get('id') or 'N/A'
         saved_id = saved_ids[index] if index < len(saved_ids) else None
         if type(saved_id) is int and saved_id > 0:
             source_ids[source_id] = saved_id
@@ -741,7 +760,10 @@ def get_source_paragraphs(
     A document keeps the numbers it was given earlier in the chat while its text is unchanged.
     """
     spans = [
-        [split_paragraphs(doc, max_size) if isinstance(doc, str) else [] for doc in source.get('document', [])]
+        [
+            split_paragraphs(doc, max_size) if isinstance(doc, str) and not meta.get('citation_key') else []
+            for doc, meta in zip(source.get('document', []), source.get('metadata', []))
+        ]
         for source in sources
     ]
     totals = {}
@@ -807,11 +829,13 @@ def get_source_context(
         for index, (doc, meta, citation_id) in enumerate(
             zip(source.get('document', []), source.get('metadata', []), source['citation_ids'])
         ):
-            src_name = source.get('source', {}).get('name')
+            src_name = meta.get('source_file_name') or source.get('source', {}).get('name')
             src_type = source.get('source', {}).get('type')
             src_rid = source.get('source', {}).get('id') if src_type != 'text' else None
             doc_paragraphs = source_paragraphs[index] if index < len(source_paragraphs) else []
-            if not include_content:
+            if meta.get('citation_key'):
+                body = doc
+            elif not include_content:
                 body = ''
             elif doc_paragraphs:
                 body = mark_paragraphs(doc, citation_id, doc_paragraphs)
@@ -824,12 +848,21 @@ def get_source_context(
                 extra_attrs += f' {key}="{html.escape(str(value))}"'
             context_string += (
                 f'<source id="{citation_id}"'
-                + (f' name="{src_name}"' if src_name else '')
+                + (f' name="{html.escape(str(src_name))}"' if src_name else '')
                 + (f' resource-type="{src_type}"' if src_type else '')
                 + (f' resource-id="{src_rid}"' if src_rid else '')
                 + extra_attrs
                 + f'>{body}</source>\n'
             )
+    if any(
+        meta.get('citation_key') and (source_location(meta.get('location')) or {}).get('type') == 'spreadsheet_range'
+        for source in sources
+        for meta in source.get('metadata', [])
+    ):
+        context_string += (
+            'Cite each spreadsheet record separately using its own [source id]. '
+            'Copy sheet names and cell ranges exactly as supplied. Never infer row numbers.\n'
+        )
     return context_string
 
 
@@ -1387,6 +1420,8 @@ async def chat_completion_tools_handler(
                         {'name': tool_function_name, 'arguments': tool_function_params, 'call_id': str(uuid4())},
                     )
 
+                except KnowledgeSearchUnavailable:
+                    raise
                 except Exception as e:
                     tool_result = {'error': str(e)}
 
@@ -1466,9 +1501,13 @@ async def chat_completion_tools_handler(
             else:
                 await tool_call_handler(result)
 
+        except KnowledgeSearchUnavailable:
+            raise
         except Exception as e:
             log.debug('Error: %s', e)
             content = None
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         log.debug('Error: %s', e)
         content = None
@@ -2043,6 +2082,7 @@ async def chat_completion_files_handler(
                 request=request,
                 items=files,
                 queries=queries,
+                original_query=get_last_user_message(body['messages']),
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
                     query, prefix=prefix, user=user
                 ),
@@ -2055,6 +2095,8 @@ async def chat_completion_files_handler(
                 full_context=all_full_context or rag_config.get('rag.full_context'),
                 user=user,
             )
+        except KnowledgeSearchUnavailable:
+            raise
         except Exception as e:
             log.exception(e)
 
@@ -2071,7 +2113,12 @@ async def chat_completion_files_handler(
 
             for index, _ in enumerate(documents):
                 metadata = metadatas[index] if index < len(metadatas) else None
-                _id = (metadata or {}).get('source') or (src_info or {}).get('id') or 'N/A'
+                _id = (
+                    (metadata or {}).get('citation_key')
+                    or (metadata or {}).get('source')
+                    or (src_info or {}).get('id')
+                    or 'N/A'
+                )
                 unique_ids.add(_id)
 
         sources_count = len(unique_ids)
@@ -2731,7 +2778,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
         knowledge_files = []
         for item in model_knowledge:
-            if item.get('collection_name'):
+            # Keep on upgrade. The legacy collection shortcut loses both the
+            # file ID and its parent KB, which RelRAG needs for scoped search.
+            if item.get('type') == 'file' and item.get('id'):
+                knowledge_files.append(item)
+            elif item.get('collection_name'):
                 knowledge_files.append(
                     {
                         'id': item.get('collection_name'),
@@ -3333,6 +3384,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         request, form_data, extra_params, user, models, tools_dict
                     )
                     sources.extend(flags.get('sources', []))
+                except KnowledgeSearchUnavailable:
+                    raise
                 except Exception as e:
                     log.exception(e)
 
@@ -3342,6 +3395,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
             sources.extend(flags.get('sources', []))
+        except KnowledgeSearchUnavailable:
+            raise
         except Exception as e:
             log.exception(e)
 
@@ -3689,6 +3744,8 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         finally:
             tool_call['ended_at'] = time.time()
             tool_call['duration'] = time.perf_counter() - started
+    except KnowledgeSearchUnavailable:
+        raise
     except Exception as e:
         result = {'error': str(e)}
     # Check the local transport error before the response headers are stripped.

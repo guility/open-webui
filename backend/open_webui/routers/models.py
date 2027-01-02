@@ -238,19 +238,21 @@ async def _verify_knowledge_file_access(
     db: AsyncSession,
     previous: list | None = None,
 ) -> None:
-    """Raise 403 if any newly added knowledge item references a file the caller cannot read."""
-    if not knowledge_items or user.role == 'admin':
+    """Check file access and save authoritative hints for future reindexing."""
+    from open_webui.models.knowledge import Knowledges
+
+    refs = [
+        item
+        for item in knowledge_items or []
+        if isinstance(item, dict) and item.get('type') == 'file' and item not in (previous or [])
+    ]
+    if not refs:
         return
-    previous_file_ids = {
-        item.get('id') for item in previous or [] if isinstance(item, dict) and item.get('type') == 'file'
-    }
-    for item in knowledge_items:
-        if not isinstance(item, dict) or item.get('type') != 'file':
-            continue
+    for item in refs:
         file_id = item.get('id')
-        if not file_id or file_id in previous_file_ids:
-            continue
-        if not await has_access_to_file(file_id, 'read', user, db=db):
+        if not isinstance(file_id, str) or not file_id:
+            raise HTTPException(400, 'Missing knowledge file ID.')
+        if user.role != 'admin' and not await has_access_to_file(file_id, 'read', user, db=db):
             log.warning(
                 'knowledge file access denied: user %s cannot read file %s',
                 user.id,
@@ -260,6 +262,27 @@ async def _verify_knowledge_file_access(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
             )
+
+    # Keep on Open WebUI upgrades. A direct file is not a grant to its
+    # collection. Never use a client-supplied digest to repair an attachment.
+    files = {f.id: f for f in await Files.get_file_metadatas_by_ids([ref['id'] for ref in refs], db=db)}
+    for item in refs:
+        file = files.get(item['id'])
+        if not file:
+            raise HTTPException(400, 'A referenced knowledge file is missing. Select it again.')
+        collection = item.get('collection')
+        kb_id = item.get('knowledge_id') or (collection.get('id') if isinstance(collection, dict) else None)
+        if not kb_id:
+            continue
+        if not isinstance(kb_id, str) or not await Knowledges.has_file(kb_id, file.id, db=db):
+            raise HTTPException(400, 'The selected file no longer belongs to this knowledge base.')
+        item['knowledge_id'] = kb_id
+        for key in ('file', 'meta', 'collection', 'hash', 'file_hash'):
+            item.pop(key, None)
+        if file.hash:
+            item['hash'] = file.hash
+        if (file.meta or {}).get('file_hash'):
+            item['file_hash'] = file.meta['file_hash']
 
 
 # Get Models
@@ -993,18 +1016,13 @@ async def _verify_version_dependencies(request, form, user, db, previous: list |
         available = await get_all_models(request, user=user)
         if not any(model['id'] == form.base_model_id for model in available):
             raise HTTPException(400, 'The base model is unavailable.')
-    previous_file_ids = {
-        item.get('id') for item in previous or [] if isinstance(item, dict) and item.get('type') == 'file'
-    }
+    # Restoring a version must check the same file bindings as editing a model.
+    await _verify_knowledge_file_access(form.meta.knowledge, user, db, previous)
     for item in form.meta.knowledge or []:
         if not isinstance(item, dict) or not item.get('id') or item.get('legacy'):
             continue
         if item.get('type') == 'file':
-            if item['id'] in previous_file_ids:
-                continue
-            file = await Files.get_file_by_id(item['id'], db=db)
-            if not file or not (user.role == 'admin' or await has_access_to_file(file.id, 'read', user, db=db)):
-                raise HTTPException(400, 'A referenced knowledge file is missing or inaccessible.')
+            continue
         elif item.get('type') == 'note':
             await require_resource('note', item['id'], await Notes.get_note_by_id(item['id'], db=db))
         else:

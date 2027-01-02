@@ -10,6 +10,7 @@
 		updateKnowledgeDirectory,
 		deleteKnowledgeDirectory,
 		moveFileInKnowledge,
+		getKnowledgeFileDependencyCount,
 		removeFileFromKnowledgeById
 	} from '$lib/apis/knowledge';
 	import { deleteFileById, renameFileById, getFileBlobById } from '$lib/apis/files';
@@ -75,6 +76,7 @@
 	} | null = null;
 	let showDelete = false;
 	let deleteContents = true;
+	let assistantCount: number | null = null;
 	let listElement: HTMLDivElement;
 	const key = (id: string | null) => id ?? 'root';
 	const directoryOf = (file: KnowledgeFile) =>
@@ -326,8 +328,19 @@
 		}
 	};
 	const askDelete = (value: typeof deletion) =>
-		guard(() => {
+		guard(async () => {
 			deletion = value;
+			// Keep on upgrades. Only show the confirmation for the file whose dependencies were checked.
+			if (value?.file?.id) {
+				const id = knowledge.id;
+				const count = await getKnowledgeFileDependencyCount(
+					getAccessToken(),
+					id,
+					value.file.id
+				).catch(() => null);
+				if (!mounted || deletion !== value || knowledge.id !== id) return;
+				assistantCount = count;
+			}
 			deleteContents = true;
 			showDelete = true;
 		});
@@ -382,11 +395,33 @@
 			remove
 		)}
 >
-	{#if deletion?.directory}<label class="flex items-center gap-2 text-xs"
-			><input type="checkbox" bind:checked={deleteContents} />{$i18n.t(
-				'Delete all contents inside this directory'
-			)}</label
-		>{/if}
+	{#if deletion?.file}
+		<p class="break-words text-sm text-gray-700 dark:text-gray-300">{fileName(deletion.file)}</p>
+		{#if assistantCount !== 0}
+			<p role="alert" class="mt-2 text-sm text-amber-800 dark:text-amber-300">
+				{assistantCount === null
+					? $i18n.t(
+							'Could not check whether assistants use this file. Removing it may break their links.'
+						)
+					: $i18n.t(
+							'Assistants linked to this file — {{total}}. Removing it may break their links.',
+							{
+								total: assistantCount
+							}
+						)}
+			</p>
+		{/if}
+	{:else if deletion?.directory}
+		<label class="flex items-center gap-2 text-xs">
+			<input type="checkbox" bind:checked={deleteContents} />
+			{$i18n.t('Delete all contents inside this directory')}
+		</label>
+		{#if deleteContents}
+			<p class="mt-2 text-sm text-amber-800 dark:text-amber-300">
+				{$i18n.t('Assistants may lose access to the removed files.')}
+			</p>
+		{/if}
+	{/if}
 </ConfirmDialog>
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div

@@ -985,6 +985,25 @@ async def leave_note(sid, data):
         await publish_note_presence(note_id)
 
 
+@sio.on('citation:watch')
+async def watch_citation(sid):
+    if await get_socket_session_user(sid):
+        await sio.enter_room(sid, 'citation-watchers')
+
+
+@sio.on('citation:leave')
+async def leave_citation(sid):
+    await sio.leave_room(sid, 'citation-watchers')
+
+
+async def invalidate_citation_access():
+    # No file identifiers, user identities or KB names in a revalidation signal.
+    try:
+        await sio.emit('citation:recheck', {}, room='citation-watchers')
+    except Exception:
+        log.warning('Citation revalidation signal unavailable. Clients also poll for access.')
+
+
 @sio.on('artifact:join')
 async def join_artifact(sid, data):
     from open_webui.models.artifacts import Artifacts

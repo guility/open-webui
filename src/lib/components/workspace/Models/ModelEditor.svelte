@@ -53,6 +53,7 @@
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import Tags from '$lib/components/common/Tags.svelte';
 	import Knowledge from '$lib/components/workspace/Models/Knowledge.svelte';
+	import { toModelKnowledgeReference } from './Knowledge/reference';
 	import ToolsSelector from '$lib/components/workspace/Models/ToolsSelector.svelte';
 	import TypeaheadSelector from './TypeaheadSelector.svelte';
 	import SkillsSelector from '$lib/components/workspace/Models/SkillsSelector.svelte';
@@ -436,27 +437,6 @@
 	const loadVoices = async () => {
 		const res = await getVoices(getAccessToken()).catch(() => null);
 		voices = res?.voices ?? [];
-	};
-
-	const toModelKnowledgeReference = (item: any) => {
-		if (!item || typeof item !== 'object') {
-			return item;
-		}
-
-		return Object.fromEntries(
-			[
-				'id',
-				'name',
-				'type',
-				'description',
-				'context',
-				'legacy',
-				'collection_name',
-				'collection_names'
-			]
-				.filter((key) => item[key] !== undefined && item[key] !== null && item[key] !== '')
-				.map((key) => [key, item[key]])
-		);
 	};
 
 	$: modelInfo = (() => {

@@ -100,7 +100,9 @@
 		distances?: number[];
 	} | null = null;
 
-	$: isExternalKnowledge = knowledge?.meta?.source === 'external';
+	$: isExternalKnowledge =
+		knowledge?.meta?.source === 'external' &&
+		knowledge?.meta?.external?.capabilities?.manage_files !== true;
 
 	let browser: KnowledgeBrowser;
 	const init = async () => {
@@ -1071,7 +1073,7 @@
 								{knowledge?.meta?.external?.provider ?? $i18n.t('Provider')}
 							</div>
 							<div class="px-2 py-1 rounded-lg bg-base-50 dark:bg-base-850">
-								{$i18n.t('Service Account')}
+								{knowledge?.meta?.external?.effective_role ?? $i18n.t('Service Account')}
 							</div>
 						</div>
 
@@ -1085,7 +1087,9 @@
 							<div>
 								<div class="text-xs text-base-500 mb-1">{$i18n.t('Auth Mode')}</div>
 								<div class="rounded-xl bg-base-50 dark:bg-base-850 px-3 py-2">
-									{$i18n.t('Admin-managed service account')}
+									{knowledge?.meta?.external?.connection_id === 'relrag-core'
+										? 'OIDC'
+										: $i18n.t('Admin-managed service account')}
 								</div>
 							</div>
 						</div>
@@ -1187,4 +1191,7 @@
 			'This will remove all files and directories from this knowledge base. This action cannot be undone.'
 		)}
 	</div>
+	<p class="mt-2 text-sm text-amber-800 dark:text-amber-300">
+		{$i18n.t('Assistants may lose access to the removed files.')}
+	</p>
 </ConfirmDialog>

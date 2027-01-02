@@ -31,6 +31,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +45,10 @@ KNOWLEDGE_SORTABLE_FIELDS = {'name', 'created_at', 'updated_at'}
 # Knowledge DB Schema
 # Let what was gathered here outlast the one who gathered it,
 # and still teach when the builder is gone.
+
+
+class KnowledgeMembershipChanged(Exception):
+    """A file was linked while the managed deletion was in progress."""
 
 
 class Knowledge(Base):
@@ -209,13 +214,15 @@ class KnowledgeTable:
         return knowledge_model
 
     async def insert_new_knowledge(
-        self, user_id: str, form_data: KnowledgeForm, db: Optional[AsyncSession] = None
+        self, user_id: str, form_data: KnowledgeForm, db: Optional[AsyncSession] = None, *, meta: dict | None = None
     ) -> Optional[KnowledgeModel]:
         async with get_async_db_context(db) as db:
             knowledge = KnowledgeModel(
                 **{
                     **form_data.model_dump(exclude={'access_grants', 'meta'}),
-                    'meta': form_data.meta.model_dump() if form_data.meta else None,
+                    # Keep on upgrade. Bind server-selected storage in the INSERT
+                    # so a failed second write cannot leave a RelRAG base local.
+                    'meta': {**(form_data.meta.model_dump() if form_data.meta else {}), **(meta or {})} or None,
                     'id': str(uuid.uuid4()),
                     'user_id': user_id,
                     'created_at': int(time.time()),
@@ -236,6 +243,74 @@ class KnowledgeTable:
                     return None
             except Exception:
                 return None
+
+    async def migrate_to_relrag(
+        self,
+        knowledge: KnowledgeModel,
+        files: list[FileModel],
+        prepared: list[FileModel],
+        meta: dict,
+        db: AsyncSession,
+    ) -> bool:
+        """Keep on upgrade. Switch one native base only after all its originals are searchable."""
+        originals = {file.id: file for file in files}
+        targets = {file.id: file for file in prepared}
+        try:
+            # Remote indexing ran without locks. Re-read even cached ORM rows, and
+            # hold the membership and originals stable until the binding is committed.
+            if db.get_bind().dialect.name == 'sqlite' and not db.in_transaction():
+                await db.execute(text('BEGIN IMMEDIATE'))
+            current = await db.get(Knowledge, knowledge.id, with_for_update=True, populate_existing=True)
+            if (
+                current is None
+                or (current.meta or {}).get('source') == 'external'
+                or any(
+                    getattr(current, key) != getattr(knowledge, key)
+                    for key in ('user_id', 'name', 'description', 'meta', 'created_at', 'updated_at')
+                )
+            ):
+                await db.rollback()
+                return False
+
+            links = select(KnowledgeFile.file_id).where(KnowledgeFile.knowledge_id == knowledge.id)
+            linked_ids = set(await db.scalars(links.with_for_update()))
+            if not (
+                linked_ids == originals.keys() == targets.keys() and len(linked_ids) == len(files) == len(prepared)
+            ):
+                await db.rollback()
+                return False
+
+            rows = await db.scalars(
+                select(File)
+                .where(File.id.in_(links))
+                .order_by(File.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            rows = rows.all()
+            if len(rows) != len(linked_ids):
+                await db.rollback()
+                return False
+            for row in rows:
+                original, target = originals[row.id], targets[row.id]
+                digest = (target.meta or {}).get('file_hash')
+                if not target.path or not digest:
+                    await db.rollback()
+                    return False
+                file_meta = {**(original.meta or {}), 'file_hash': digest, 'relrag_managed': True}
+                # A previous base in the same run may already have migrated this shared file.
+                migrated = original.model_copy(update={'path': target.path, 'meta': file_meta})
+                if FileModel.model_validate(row) not in (original, migrated):
+                    await db.rollback()
+                    return False
+                row.path, row.meta = target.path, file_meta
+
+            current.meta = {**(current.meta or {}), **meta}
+            await db.commit()
+            return True
+        except Exception:
+            await db.rollback()
+            raise
 
     async def get_knowledge_bases(
         self, skip: int = 0, limit: int = 30, db: Optional[AsyncSession] = None
@@ -384,7 +459,9 @@ class KnowledgeTable:
             ):
                 from open_webui.retrieval.external import list_virtual_knowledge
 
-                virtual = await list_virtual_knowledge(filter.get('user_id'), filter.get('query'))
+                virtual = await list_virtual_knowledge(
+                    filter.get('user_id'), filter.get('query'), acting_user_id=user_id
+                )
                 knowledge_bases.extend(
                     KnowledgeUserModel.model_validate({**item.model_dump(), 'file_count': 0}) for item in virtual
                 )
@@ -708,16 +785,69 @@ class KnowledgeTable:
             result = await db.execute(select(KnowledgeFile.file_id).filter_by(knowledge_id=knowledge_id))
             return list(result.scalars().all())
 
-    async def get_files_by_id(self, knowledge_id: str, db: Optional[AsyncSession] = None) -> list[FileModel]:
+    async def get_files_by_id(
+        self, knowledge_id: str, db: Optional[AsyncSession] = None, *, strict: bool = False
+    ) -> list[FileModel]:
         try:
             async with get_async_db_context(db) as db:
                 result = await db.execute(
                     select(File)
-                    .join(KnowledgeFile, File.id == KnowledgeFile.file_id)
+                    .select_from(KnowledgeFile)
+                    .join(File, File.id == KnowledgeFile.file_id, isouter=strict)
                     .filter(KnowledgeFile.knowledge_id == knowledge_id)
                 )
                 files = result.scalars().all()
                 return [FileModel.model_validate(file) for file in files]
+        except Exception:
+            # Reindexing synchronizes the complete KB membership, including empty bases.
+            # Never interpret a failed read or a dangling link as an empty snapshot.
+            if strict:
+                raise
+            return []
+
+    async def get_membership_file_names(
+        self, knowledge_id: str, db: Optional[AsyncSession] = None, *, file_id: str | None = None
+    ) -> dict[str, str]:
+        """Keep on upgrade. Read only citation names and IDs, never File.data or partial links."""
+        async with get_async_db_context(db) as db:
+            query = (
+                select(KnowledgeFile.file_id, File.filename)
+                .select_from(KnowledgeFile)
+                .outerjoin(File, File.id == KnowledgeFile.file_id)
+                .where(KnowledgeFile.knowledge_id == knowledge_id)
+            )
+            if file_id is not None:
+                query = query.where(KnowledgeFile.file_id == file_id)
+            result = await db.execute(query)
+            names = {}
+            for file_id, filename in result:
+                if not file_id or not filename or not filename.strip():
+                    raise ValueError('Incomplete knowledge file reference.')
+                names[file_id] = filename
+            return names
+
+    async def get_file_metadatas_by_id(
+        self, knowledge_id: str, db: Optional[AsyncSession] = None
+    ) -> list[FileMetadataResponse]:
+        """Column-only listing: File.data holds each file's full extracted
+        text, which metadata views must never load."""
+        try:
+            async with get_async_db_context(db) as db:
+                result = await db.execute(
+                    select(File.id, File.hash, File.meta, File.created_at, File.updated_at)
+                    .join(KnowledgeFile, File.id == KnowledgeFile.file_id)
+                    .filter(KnowledgeFile.knowledge_id == knowledge_id)
+                )
+                return [
+                    FileMetadataResponse(
+                        id=row.id,
+                        hash=row.hash,
+                        meta=row.meta,
+                        created_at=row.created_at,
+                        updated_at=row.updated_at,
+                    )
+                    for row in result.all()
+                ]
         except Exception:
             return []
 
@@ -817,13 +947,28 @@ class KnowledgeTable:
         except Exception:
             return False
 
+    async def lock_file_for_removal(self, file: FileModel, *, db: AsyncSession) -> tuple[set[str], bool]:
+        """Serialize removals and FK inserts on the parent until detach or deletion is committed."""
+        if not await db.scalar(select(File.id).where(File.id == file.id, File.path == file.path).with_for_update()):
+            return set(), False
+        parents = await db.scalars(select(KnowledgeFile.knowledge_id).where(KnowledgeFile.file_id == file.id))
+        # An independent upload (including a private chat) may use the same canonical S3 object.
+        # Other indexed copies have logical_file rows. Only an independent
+        # personal/legacy owner requires a pin outside RelRAG's own GC check.
+        others = await db.scalars(select(File.meta).where(File.id != file.id, File.path == file.path))
+        independent = any(
+            (meta or {}).get('relrag_managed') is not True or (meta or {}).get('relrag_chat') is True for meta in others
+        )
+        return set(parents), independent
+
     async def remove_file_from_knowledge_by_id(
-        self, knowledge_id: str, file_id: str, db: Optional[AsyncSession] = None
+        self, knowledge_id: str, file_id: str, db: Optional[AsyncSession] = None, *, commit: bool = True
     ) -> bool:
         try:
             async with get_async_db_context(db) as db:
                 await db.execute(delete(KnowledgeFile).filter_by(knowledge_id=knowledge_id, file_id=file_id))
-                await db.commit()
+                if commit:
+                    await db.commit()
                 return True
         except Exception:
             return False
@@ -897,15 +1042,25 @@ class KnowledgeTable:
             log.exception(e)
             return None
 
-    async def delete_knowledge_by_id(self, id: str, db: Optional[AsyncSession] = None) -> bool:
+    async def delete_knowledge_by_id(
+        self, id: str, db: Optional[AsyncSession] = None, *, require_empty: bool = False
+    ) -> bool:
         try:
             async with get_async_db_context(db) as db:
-                await AccessGrants.revoke_all_access('knowledge', id, db=db)
+                if require_empty:
+                    # The FK takes a key-share lock on insert. Keep the parent
+                    # locked until commit, including through grant revocation.
+                    await db.scalar(select(Knowledge.id).where(Knowledge.id == id).with_for_update())
+                    if await db.scalar(select(KnowledgeFile.id).where(KnowledgeFile.knowledge_id == id).limit(1)):
+                        raise KnowledgeMembershipChanged
+                await AccessGrants.revoke_all_access('knowledge', id, db=db, commit=not require_empty)
                 recipients = await delete_resource_comments('knowledge', [id], db=db)
                 await db.execute(delete(Knowledge).filter_by(id=id))
                 await db.commit()
                 await emit_changes(recipients)
                 return True
+        except KnowledgeMembershipChanged:
+            raise
         except Exception:
             return False
 

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { getAccessToken } from '$lib/stores/session';
+	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import { resolveMachineTarget } from '$lib/apis/machines';
 	// Keep keys in nested template expressions visible to i18next-parser.
 	// $i18n.t("Terminal unavailable");
@@ -16,6 +17,7 @@
 	import Icon from '$lib/components/chat/FileNav/Icon.svelte';
 	import { fileIconName } from '$lib/components/chat/FileNav/fileIcon';
 	import { normalizeDocumentTargetPage } from '$lib/utils/documentPreview';
+	import { documentPreview } from './documentPreview';
 
 	export let item: any;
 	export let chatId = '';
@@ -187,7 +189,8 @@
 			} else if (fileId) {
 				const result = await blobForPreview();
 				if (!result) throw new Error(t('Preview failed'));
-				fileContent = await result.blob.text();
+				const source = await result.blob.text();
+				fileContent = item.generated ? documentPreview(getExt(path), source) : source;
 			} else if (machine) {
 				fileContent = await readFile(machine, path);
 			}
@@ -245,6 +248,16 @@
 			</div>
 		</button>
 
+		{#if fileId && item?.bibliography}
+			<a
+				href={`${WEBUI_API_BASE_URL}/files/${encodeURIComponent(fileId)}/bibliography`}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="me-2 shrink-0 text-xs text-blue-700 underline underline-offset-2 dark:text-blue-300"
+			>
+				{$i18n.t('Document bibliography')}
+			</a>
+		{/if}
 		<button
 			type="button"
 			class="me-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
@@ -280,6 +293,7 @@
 			>
 				<FilePreview
 					selectedFile={path}
+					allowScripts={item.generated ? false : undefined}
 					fileLoading={loading}
 					{fileImageUrl}
 					{fileVideoUrl}

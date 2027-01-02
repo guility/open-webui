@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import errno
 import hashlib
 import logging
@@ -8,7 +9,7 @@ import uuid
 from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import quote
 
 from fastapi import (
@@ -17,15 +18,18 @@ from fastapi import (
     Depends,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     Request,
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from open_webui.config import (
     BYPASS_ADMIN_ACCESS_CONTROL,
+    RELRAG_MANAGED_STORAGE,
+    S3_BUCKET_NAME,
     STORAGE_LOCAL_CACHE,
     STORAGE_PROVIDER,
     THREAD_POOL_SIZE,
@@ -47,6 +51,8 @@ from open_webui.models.files import (
 from open_webui.models.groups import Groups
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import Users
+from open_webui.retrieval import relrag_chat, relrag_private
+from open_webui.retrieval.relrag_managed import is_relrag_file
 from open_webui.retrieval.utils import is_full_text
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.audio import transcribe
@@ -250,6 +256,28 @@ async def process_uploaded_file(
                     db=db_session,
                 )
             await Files.update_file_data_by_id(file_item.id, {'status': 'processing'}, db=db_session)
+            # Keep this branch before local extraction on upgrade. Only the original goes
+            # to Storage. The owner-bound index and extracted text stay in RelRAG.
+            if relrag_chat.is_private(file_item):
+
+                def read_original():
+                    data = Path(Storage.get_file(file_path)).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != file_item.meta['file_hash']:
+                        raise HTTPException(409, 'The stored file does not match the upload.')
+                    return base64.b64encode(data).decode('ascii')
+
+                result = await relrag_chat.request(
+                    file_item,
+                    user,
+                    'PUT',
+                    json={'filename': file_item.filename, 'content_base64': await asyncio.to_thread(read_original)},
+                )
+                if result.get('status') != 'ready':
+                    raise HTTPException(503, 'RelRAG did not finish indexing this document.')
+                await Files.update_file_data_by_id(file_item.id, {'status': 'completed'}, db=db_session)
+                await emit_to_users('file:status', {'file_id': file_item.id, 'status': 'completed'}, [user.id])
+                return
+
             content_type = file.content_type
 
             # Detect mis-labeled text files (e.g. .ts → video/mp2t)
@@ -443,6 +471,7 @@ async def upload_file_handler(
     user=Depends(get_verified_user),
     background_tasks: Optional[BackgroundTasks] = None,
     db: Optional[AsyncSession] = None,
+    document_references: list[dict] | None = None,
 ):
     log.debug('file.content_type: %s %s', file.content_type, process)
 
@@ -486,16 +515,31 @@ async def upload_file_handler(
             file_size = await asyncio.to_thread(_read_size)
 
         knowledge_id = file_metadata.get('knowledge_id')
+        managed_target = None
+        chat_document = (
+            process
+            and file_metadata.get('purpose') == 'chat'
+            and not file_metadata.get('knowledge_id')
+            and not file_metadata.get('channel_id')
+            and not (file.content_type or '').startswith(('audio/', 'video/', 'image/'))
+            and await relrag_private.enabled(request)
+        )
+        if chat_document:
+            relrag_private.private_subject(user)  # Reject unlinked users before the initial storage write.
         if knowledge_id:
-            knowledge = await Knowledges.get_knowledge_by_id(knowledge_id, db=db)
-            if not knowledge or not (
-                knowledge.user_id == user.id
-                or user.role == 'admin'
-                or await AccessGrants.has_access(
-                    user_id=user.id, resource_type='knowledge', resource_id=knowledge_id, permission='write', db=db
-                )
-            ):
-                raise HTTPException(403, ERROR_MESSAGES.ACCESS_PROHIBITED)
+            from open_webui.routers.knowledge import (
+                _verify_directory_in_knowledge,
+                _verify_knowledge_write_access,
+                is_relrag_managed_knowledge,
+                require_relrag_connection,
+            )
+
+            knowledge = await _verify_knowledge_write_access(knowledge_id, user, db)
+            await _verify_directory_in_knowledge(knowledge.id, file_metadata.get('directory_id'), db)
+            if is_relrag_managed_knowledge(knowledge):
+                await require_relrag_connection(knowledge)
+                managed_target = knowledge
+
             await check_knowledge_upload_limits(knowledge_id, 1, batch=True, file_size=file_size, db=db)
 
         max_bytes = await get_max_file_size_bytes()
@@ -514,6 +558,8 @@ async def upload_file_handler(
             'OpenWebUI-User-Id': user.id,
             'OpenWebUI-User-Name': user.name,
             'OpenWebUI-File-Id': id,
+            'OpenWebUI-Original-Filename': name,
+            **({'OpenWebUI-Knowledge-Id': managed_target.id} if managed_target else {}),
         }
         try:
             file_size, file_path = await asyncio.to_thread(Storage.upload_file, file.file, filename, tags)
@@ -543,8 +589,6 @@ async def upload_file_handler(
                 await asyncio.to_thread(Storage.delete_file, file_path)
                 raise
 
-        # SHA-256 of raw uploaded bytes for incremental sync diffing.
-        # If the client pre-computed and sent file_hash, use that.
         def _compute_hash() -> str:
             file.file.seek(0)
             digest = hashlib.sha256()
@@ -552,7 +596,10 @@ async def upload_file_handler(
                 digest.update(chunk)
             return digest.hexdigest()
 
-        file_hash = file_metadata.get('file_hash') or await asyncio.to_thread(_compute_hash)
+        # Never trust a client-provided digest for a promotable or private document.
+        file_hash = None if RELRAG_MANAGED_STORAGE or chat_document else file_metadata.get('file_hash')
+        if not file_hash:
+            file_hash = await asyncio.to_thread(_compute_hash)
 
         file_item = await Files.insert_new_file(
             user.id,
@@ -569,6 +616,10 @@ async def upload_file_handler(
                         'content_type': (file.content_type if isinstance(file.content_type, str) else None),
                         'size': file_size,
                         'file_hash': file_hash,
+                        **({'relrag_managed': False} if RELRAG_MANAGED_STORAGE else {}),
+                        **({'relrag_chat': True} if chat_document else {}),
+                        # Only the server-side document builder can set this top-level field.
+                        **({'document_references': document_references} if document_references else {}),
                         'data': file_metadata,
                     },
                 }
@@ -580,6 +631,22 @@ async def upload_file_handler(
             channel = await Channels.get_channel_by_id_and_user_id(file_metadata['channel_id'], user.id, db=db)
             if channel:
                 await Channels.add_file_to_channel_by_id(channel.id, file_item.id, user.id, db=db)
+
+        if managed_target:
+            from open_webui.routers.knowledge import link_relrag_file
+
+            if not file_item:
+                raise HTTPException(status_code=500, detail='Unable to save the uploaded file.')
+            try:
+                await link_relrag_file(managed_target, file_item, file_metadata.get('directory_id') or None, user, db)
+            except HTTPException as exc:
+                await Files.update_file_data_by_id(file_item.id, {'status': 'failed', 'error': exc.detail}, db=db)
+                raise
+            file_item = await Files.update_file_data_by_id(file_item.id, {'status': 'completed', 'error': None}, db=db)
+            if not file_item:
+                raise HTTPException(status_code=500, detail='Unable to finalize the uploaded file.')
+            await emit_to_users('file:status', {'file_id': file_item.id, 'status': 'completed'}, [user.id])
+            return {'status': True, **file_item.model_dump()}
 
         if process:
             if background_tasks and process_in_background:
@@ -648,7 +715,11 @@ async def list_files(
     skip = (page - 1) * PAGE_SIZE
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
 
-    return await Files.get_file_list(user_id=user_id, skip=skip, limit=PAGE_SIZE, content=content, db=db)
+    result = await Files.get_file_list(user_id=user_id, skip=skip, limit=PAGE_SIZE, content=content, db=db)
+    if user_id is None:
+        result.items = [file for file in result.items if not relrag_chat.hidden(file, user.id)]
+
+    return result
 
 
 # Search Files
@@ -672,6 +743,9 @@ async def search_files(
 ):
     user_id = None if (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL) else user.id
     files = await _search_files(filename, content, skip, limit, user_id, db)
+    if user_id is None:
+        files = [file for file in files or [] if not relrag_chat.hidden(file, user.id)]
+
     if not files:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -719,6 +793,10 @@ async def count_user_files(
 async def delete_all_files(
     request: Request, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)
 ):
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+
+    if RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID or getattr(Storage, 'relrag_managed', False) is True:
+        raise HTTPException(409, 'Bulk deletion is disabled for managed storage.')
     result = await Files.delete_all_files(db=db)
     if result:
         try:
@@ -747,13 +825,19 @@ async def delete_all_files(
 async def get_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    managed = _managed_file(file)
+    if await _local_file_read(id, file, user, db, managed):
+        if managed:
+            payload = file.model_dump()
+            payload['data'] = {k: v for k, v in (file.data or {}).items() if k != 'content'}
+            payload['meta'] = {**(file.meta or {}), 'relrag_managed': True}
+            return {**payload, 'full_text': False}
         config = await Config.get_many(
             'rag.full_context_char_threshold', 'rag.full_text_threshold_type', 'rag.tiktoken_encoding_name', db=db
         )
@@ -774,15 +858,15 @@ async def get_file_process_status(
     user=Depends(get_verified_user),
 ):
     # Let DB helpers own short-lived sessions so remote calls and streams do not hold pool connections.
-    file_owner_ids = await Files.get_owner_ids_by_file_ids([id])
+    file = await Files.get_file_by_id(id, content=False)
 
-    if id not in file_owner_ids:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file_owner_ids[id] == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user):
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user):
         if stream:
             MAX_FILE_PROCESSING_DURATION = 3600 * 2
 
@@ -831,20 +915,241 @@ async def get_file_process_status(
 # Get File Data Content By Id
 
 
+def _relrag_file_error(exc: Exception) -> HTTPException:
+    # Keep this translation for all three file views on Open WebUI upgrades.
+    # Preserve gateway refusals without returning internal URLs, headers or bodies.
+    import httpx
+
+    from open_webui.retrieval.relrag_obo import MissingRelRAGIdentity
+
+    code = 503
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if not 400 <= code < 600:
+            code = 502
+    elif isinstance(exc, httpx.TimeoutException):
+        code = 504
+    elif isinstance(exc, MissingRelRAGIdentity):
+        code = 403
+    messages = {
+        401: 'Сервис документов отклонил авторизацию. Проверьте подключение к RelRAG.',
+        403: 'Нет доступа к файлу в RelRAG.',
+        429: 'Превышен лимит запросов к сервису документов. Повторите запрос позже.',
+        503: 'Сервис документов временно недоступен.',
+        504: 'Истекло время ожидания ответа сервиса документов.',
+    }
+    return HTTPException(status_code=code, detail=messages.get(code, 'Не удалось получить файл из RelRAG.'))
+
+
+def _preview_headers(user_id: str, file_id: str, version: str) -> dict[str, str]:
+    # Revalidate the tab's Blob, without putting private documents into HTTP caches.
+    digest = hashlib.sha256(f'{user_id}\0{file_id}\0{version}'.encode()).hexdigest()
+    return {'ETag': f'"{digest}"', 'Cache-Control': 'private, no-store'}
+
+
+def _preview_matches(if_none_match: str | None, headers: dict[str, str]) -> bool:
+    # A proxy can weaken an ETag when compressing the response.
+    return any(tag.strip().removeprefix('W/') == headers['ETag'] for tag in (if_none_match or '').split(','))
+
+
+def _native_preview_version(path: Path, source: str) -> str:
+    # Remote providers rewrite their temporary copy even if the bytes are unchanged.
+    # Never trust a client-supplied file_hash for a native upload.
+    if '://' in source:
+        with path.open('rb') as stream:
+            return 'remote:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+    info = path.stat()
+    return f'local:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}'
+
+
+def _managed_file(file):
+    from open_webui.config import RELRAG_S3_COLLECTION_ID
+
+    return bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
+
+
+async def _local_file_read(id, file, user, db, managed):
+    return (
+        file.user_id == user.id
+        or (user.role == 'admin' and (not managed or BYPASS_ADMIN_ACCESS_CONTROL))
+        or await has_access_to_file(id, 'read', user, db=db)
+    )
+
+
+async def _can_read_original(id, file, user, db, *, citation=False):
+    """Recheck both grants before serving bytes, even for cached or named downloads."""
+    from open_webui.retrieval.relrag_obo import get_relrag_file_view
+
+    if not file or relrag_chat.hidden(file, user.id):
+        return False
+    if relrag_chat.is_private(file):
+        state = await relrag_chat.request(file, user, params={'view': 'status'})
+    else:
+        managed = _managed_file(file)
+        if not await _local_file_read(id, file, user, db, managed):
+            return False
+        if not managed:
+            return not citation
+        try:
+            state = await get_relrag_file_view(id, user, 'status')
+        except Exception as exc:
+            raise _relrag_file_error(exc) from None
+    return isinstance(state, dict) and state.get('status') in ('ready', 'parsing', 'pending', 'retrying', 'failed')
+
+
+# RelRAG previews inherit the original file ACL. Keep this gate and the OBO
+# request together when upgrading Open WebUI, including for converted files.
+@router.get('/{id}/relrag/{view}')
+async def get_relrag_view(
+    id: str,
+    view: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+    if_none_match: Annotated[str | None, Header()] = None,
+):
+    from open_webui.retrieval.relrag_obo import get_relrag_file_view
+
+    file = await Files.get_file_by_id(id, db=db)
+    if not file or view not in ('status', 'preview') or relrag_chat.hidden(file, user.id):
+        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+    if relrag_chat.is_private(file):
+        result = await relrag_chat.request(file, user, params={'view': view}, binary=view == 'preview')
+    else:
+        if not (_managed_file(file) and await _local_file_read(id, file, user, db, managed=True)):
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+        try:
+            result = await get_relrag_file_view(id, user, view)
+        except Exception as exc:
+            raise _relrag_file_error(exc) from None
+    if result is None:
+        raise HTTPException(status_code=409, detail='RelRAG is preparing this file')
+    if view == 'preview':
+        # A new conversion may produce different bytes for the same original.
+        headers = _preview_headers(user.id, id, 'converted:' + hashlib.sha256(result).hexdigest())
+        headers['X-Content-Type-Options'] = 'nosniff'
+        if _preview_matches(if_none_match, headers):
+            return Response(status_code=304, headers=headers)
+        return Response(content=result, media_type='application/octet-stream', headers=headers)
+    return result
+
+
+def _reference_page(content, status=200, attachment=False):
+    headers = {
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        'Referrer-Policy': 'no-referrer',
+    }
+    if attachment:
+        headers['Content-Disposition'] = 'attachment; filename="bibliography.html"'
+    return Response(content, status_code=status, media_type='text/html', headers=headers)
+
+
+@router.head('/{id}/citation-access')
+async def citation_access(
+    id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Re-authorize the open viewer without downloading, decoding or re-rendering its original."""
+    file = await Files.get_file_by_id(id, db=db)
+    try:
+        allowed = await _can_read_original(id, file, user, db, citation=True)
+    except HTTPException:
+        allowed = False
+    return Response(status_code=204 if allowed else 404, headers={'Cache-Control': 'private, no-store'})
+
+
+@router.get('/{id}/cite/{version}/{locator}')
+async def get_document_citation(
+    id: str,
+    version: str,
+    locator: str,
+    user=Depends(get_verified_user),
+    viewer: bool = False,
+    accept: Annotated[str, Header()] = '',
+):
+    from urllib.parse import urlsplit
+    from open_webui.utils.document_references import public_base
+    from open_webui.tools.documents import SourceChanged, show_citation
+
+    try:
+        # Keep issued URLs and the non-interactive excerpt API. The viewer reads a
+        # fresh, access-checked snapshot, never an unversioned /content download.
+        headers = {'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'Vary': 'Accept'}
+        if viewer:
+            return JSONResponse(await show_citation(id, version, locator, user, viewer=True), headers=headers)
+        content = await show_citation(id, version, locator, user)
+        if 'text/html' in accept.lower():
+            base = urlsplit(public_base()).path
+            target = '/'.join(quote(part, safe='') for part in (id, version, locator))
+            return RedirectResponse(f'{base}/citation/{target}', headers=headers)
+        return _reference_page(content)
+    except SourceChanged:
+        return _reference_page('Версия источника изменилась. Обновите ссылку в документе.', 409)
+    except (ValueError, PermissionError, FileNotFoundError):
+        pass
+    except HTTPException as exc:
+        if exc.status_code not in (401, 403, 404):
+            return _reference_page('Источник временно недоступен.', 503)
+    except Exception as exc:
+        log.warning('Could not read document citation: %s', type(exc).__name__)
+        return _reference_page('Источник временно недоступен.', 503)
+    return _reference_page('Источник не найден или нет доступа.', 404)
+
+
+@router.get('/{id}/bibliography')
+async def get_document_bibliography(id: str, attachment: bool = False, user=Depends(get_verified_user)):
+    from html import escape
+
+    from open_webui.tools.builtin import _has_read_access_to_file
+    from open_webui.utils.document_references import HEADING, anchor, public_base
+    from open_webui.utils.document_render import html_document
+
+    file = await Files.get_file_by_id(id)
+    refs = (file.meta or {}).get('document_references') if file else None
+    if not refs or not await _has_read_access_to_file(file, user.model_dump()):
+        return _reference_page('Документ не найден или нет доступа.', 404)
+    body = f'<h1>{HEADING}</h1><h2>{escape(file.filename)}</h2>'
+    body += ''.join(f'<p>{anchor(item)}</p>' for item in refs)
+    if not attachment:
+        url = f'{public_base()}/api/v1/files/{file.id}/bibliography?attachment=true'
+        body += f'<hr><a href="{escape(url)}" download>Скачать список источников в HTML</a>'
+    return _reference_page(html_document(HEADING, body), attachment=attachment)
+
+
 @router.get('/{id}/data/content')
 async def get_file_data_content_by_id(
     id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
 ):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
-        return {'content': file.data.get('content', '')}
+    if await _local_file_read(id, file, user, db, _managed_file(file)):
+        if relrag_chat.is_private(file):
+            return {'content': await relrag_chat.content(file, user)}
+        content = (file.data or {}).get('content', '')
+        if _managed_file(file):
+            from open_webui.retrieval.relrag_obo import get_relrag_indexed_text
+
+            try:
+                relrag_content = await get_relrag_indexed_text(id, user)
+            except Exception as exc:
+                raise _relrag_file_error(exc) from None
+            if relrag_content is not None:
+                content = relrag_content
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail='RelRAG has not finished indexing this file yet. Retry after ingestion completes.',
+                )
+        return {'content': content}
     else:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -869,13 +1174,22 @@ async def update_file_data_content_by_id(
 ):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
+        if relrag_chat.is_private(file) or (_managed_file(file)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='RelRAG-managed files are immutable. Upload the updated file as a new file.',
+            )
         if not form_data.content.strip():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.EMPTY_CONTENT)
 
@@ -944,6 +1258,15 @@ async def update_file_data_content_by_id(
         )
 
 
+def _download_media_type(content_type: str | None, metadata: dict | None, headers: dict) -> str | None:
+    # Keep the card's stored MIME type, but avoid HTML page rewrites by reverse proxies.
+    media_type = (content_type or '').partition(';')[0].strip().lower()
+    if media_type == 'text/html' and isinstance(metadata, dict) and metadata.get('purpose') == 'generated':
+        headers['X-Content-Type-Options'] = 'nosniff'
+        return 'application/octet-stream'
+    return content_type
+
+
 # Get File Content By Id
 
 
@@ -953,32 +1276,48 @@ async def get_file_content_by_id(
     user=Depends(get_verified_user),
     attachment: bool = Query(False),
     db: AsyncSession = Depends(get_async_session),
+    if_none_match: Annotated[str | None, Header()] = None,
+    preview: bool = False,
 ):
     file = await Files.get_file_by_id(id, content=False, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         try:
             if not file.path:
                 raise HTTPException(status_code=404, detail='Original file is unavailable.')
+            # Keep this after the ACL on Open WebUI upgrades. RelRAG blob keys are
+            # content-addressed, so a hit needs neither an S3 download nor a local copy.
+            headers = {}
+            if preview and not attachment and _managed_file(file):
+                headers = _preview_headers(user.id, id, file.path)
+                if _preview_matches(if_none_match, headers):
+                    return Response(status_code=304, headers=headers)
             file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
 
             # Check if the file already exists in the cache
             if file_path.is_file():
-                # Handle Unicode filenames
-                filename = file.meta.get('name', file.filename)
-                encoded_filename = quote(filename)  # RFC5987 encoding
-
                 content_type = file.meta.get('content_type')
                 filename = file.meta.get('name', file.filename)
                 encoded_filename = quote(filename)
-                headers = {}
+                stat_result = None
+                if headers:
+                    # Do not give a partial local S3 download the immutable blob's ETag.
+                    stat_result = file_path.stat()
+                    expected_size = file.meta.get('size')
+                    if isinstance(expected_size, int) and stat_result.st_size != expected_size:
+                        raise HTTPException(status_code=503, detail='Incomplete file. Retry the preview.')
+                elif preview and not attachment:
+                    version = await asyncio.to_thread(_native_preview_version, file_path, file.path)
+                    headers = _preview_headers(user.id, id, version)
+                    if _preview_matches(if_none_match, headers):
+                        return Response(status_code=304, headers=headers)
 
                 if attachment:
                     headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded_filename}"
@@ -990,7 +1329,8 @@ async def get_file_content_by_id(
                         headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{encoded_filename}"
                     content_type = await _resolve_content_type(file_path, filename, content_type)
 
-                return FileResponse(file_path, headers=headers, media_type=content_type)
+                media_type = _download_media_type(content_type, file.meta.get('data'), headers)
+                return FileResponse(file_path, headers=headers, media_type=media_type, stat_result=stat_result)
 
             else:
                 raise HTTPException(
@@ -1019,7 +1359,7 @@ async def get_html_file_content_by_id(
 ):
     file = await Files.get_file_by_id(id, content=False, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
@@ -1032,7 +1372,7 @@ async def get_html_file_content_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         try:
             file_path = await asyncio.to_thread(Storage.get_file, file.path)
             file_path = Path(file_path)
@@ -1068,13 +1408,13 @@ async def get_file_content_by_id(
 ):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'read', user, db=db):
+    if await _can_read_original(id, file, user, db):
         file_path = file.path
 
         # Handle Unicode filenames
@@ -1130,13 +1470,17 @@ async def rename_file_by_id(
 ):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
         result = await Files.update_file_name_by_id(id, form_data.filename, db=db)
         if result:
             await publish_event(
@@ -1146,6 +1490,9 @@ async def rename_file_by_id(
                 subject_id=id,
                 data={'filename': form_data.filename},
             )
+            if _managed_file(file):
+                data = {k: v for k, v in (result.data or {}).items() if k != 'content'}
+                return result.model_copy(update={'data': data})
             return result
         else:
             raise HTTPException(
@@ -1168,18 +1515,45 @@ async def delete_file_by_id(
 ):
     file = await Files.get_file_by_id(id, db=db)
 
-    if not file:
+    if not file or relrag_chat.hidden(file, user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+    if (
+        file.user_id == user.id
+        or (user.role == 'admin' and (BYPASS_ADMIN_ACCESS_CONTROL or not _managed_file(file)))
+        or await has_access_to_file(id, 'write', user, db=db)
+    ):
+        managed = _managed_file(file)
+        if managed and not RELRAG_MANAGED_STORAGE:
+            raise HTTPException(409, 'RelRAG storage is read-only.')
+        chat_index = relrag_chat.has_chat_index(file)
+        if chat_index:
+            if file.user_id != user.id:
+                raise HTTPException(403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+            if (file.data or {}).get('status') in ('pending', 'processing'):
+                raise HTTPException(409, 'Wait for this document to finish processing before deleting it.')
+            relrag_private.private_subject(user)
+        if managed:
+            from open_webui.routers.knowledge import is_relrag_managed_knowledge, soft_delete_relrag_file
+
+            if file.user_id != user.id and not (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL):
+                raise HTTPException(status_code=403, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
+            await soft_delete_relrag_file(file, user)
+        if chat_index:
+            # A KB write can be denied. Delete the owner's private index only after it succeeds.
+            result = await relrag_chat.request(file, user, 'DELETE')
+            if result.get('status') is not True:
+                raise HTTPException(502, 'RelRAG did not confirm deletion.')
         # Clean up KB associations and embeddings before deleting
         knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
         for knowledge in knowledges:
             # Remove KB-file relationship
             await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, id, db=db)
+            if managed and is_relrag_managed_knowledge(knowledge):
+                continue
             # Clean KB embeddings (same logic as /knowledge/{id}/file/remove)
             try:
                 await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': id})
@@ -1190,9 +1564,12 @@ async def delete_file_by_id(
         if result:
             try:
                 await asyncio.to_thread(Storage.delete_file, file.path)
-                file_collection = f'file-{id}'
-                if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
-                    await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
+                # Keep this guard on upgrade. RelRAG has no local file index and
+                # requesting one after deletion fails on slim installations.
+                if not managed and not chat_index:
+                    file_collection = f'file-{id}'
+                    if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
+                        await ASYNC_VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
             except Exception as e:
                 log.exception(e)
                 log.error('Error deleting files')

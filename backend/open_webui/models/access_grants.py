@@ -402,6 +402,8 @@ class AccessGrantsTable:
         resource_type: str,
         resource_id: str,
         db: Optional[AsyncSession] = None,
+        *,
+        commit: bool = True,
     ) -> int:
         """Remove all access grants for a resource."""
         async with get_async_db_context(db) as db:
@@ -411,7 +413,8 @@ class AccessGrantsTable:
                     resource_id=resource_id,
                 )
             )
-            await db.commit()
+            if commit:
+                await db.commit()
             return result.rowcount
 
     async def set_access_control(

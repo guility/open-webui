@@ -9,6 +9,7 @@ import re
 import shutil
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -61,6 +62,9 @@ from open_webui.env import (
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_db, get_async_session
 from open_webui.models.files import FileModel, Files, FileUpdateForm
+from open_webui.retrieval import relrag_chat
+from open_webui.retrieval.relrag_managed import is_relrag_file
+from open_webui.config import S3_BUCKET_NAME
 from open_webui.models.knowledge import Knowledges
 from open_webui.models.users import UserModel, Users
 
@@ -149,6 +153,12 @@ log = logging.getLogger(__name__)
 # Utility functions
 # Let us find what is true among the many voices,
 # and let us not mistake the loudest answer for the wisest.
+
+
+def _managed_index(file):
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
+
+    return bool(RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID) and is_relrag_file(file, S3_BUCKET_NAME)
 
 
 def get_ef(
@@ -444,6 +454,7 @@ class CollectionNameForm(BaseModel):
 
 class ProcessUrlForm(CollectionNameForm):
     url: str
+    purpose: str | None = None
 
 
 class ProcessUrlResponse(BaseModel):
@@ -1724,6 +1735,12 @@ async def index_file(
     """
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
     file = await Files.get_file_by_id(form_data.file_id, db=db)
+    # Retain on upgrade. A private attachment must never be reparsed into a
+    # local collection or copied into SQL by the native processing endpoints.
+    if relrag_chat.hidden(file, user.id):
+        raise HTTPException(404, ERROR_MESSAGES.NOT_FOUND)
+    if relrag_chat.is_private(file) or _managed_index(file):
+        raise HTTPException(409, 'Upload a separate copy to a native knowledge base.')
     if file and file.user_id != user.id and user.role != 'admin':
         if not await has_access_to_file(file.id, 'write', user, db=db):
             file = None
@@ -2181,7 +2198,7 @@ async def process_url(
         uploaded_file = await upload_file_handler(
             request,
             file=file,
-            metadata={'source_url': form_data.url},
+            metadata={'source_url': form_data.url, **({'purpose': 'chat'} if form_data.purpose == 'chat' else {})},
             process=process and not is_image,
             process_in_background=False,
             user=user,
@@ -3056,13 +3073,15 @@ REINDEX_RUN_ID = 'reindex'
 
 async def reindex_unlinked_file_vectors(request: Request, user, progress=None) -> None:
     """Rebuild file-{id} for indexed files not linked to any knowledge base, such as chat uploads."""
+
     file_ids = await Files.get_unlinked_file_ids_with_collection()
     failed = 0
     for idx, file_id in enumerate(file_ids, start=1):
         try:
             async with get_async_db() as db:
                 file = await Files.get_file_by_id(file_id, db=db)
-                if file:
+                # A private attachment must never be copied into a local vector collection.
+                if file and not relrag_chat.is_private(file) and not _managed_index(file):
                     await reindex_file(request, file, user, db)
         except Exception as e:
             log.error(f'Error reindexing file {file_id}: {e}')
@@ -3077,6 +3096,7 @@ async def reindex_all_vectors(request: Request, user) -> None:
     Progress goes to the starting admin's socket room, which reaches them on any instance.
     """
     # Lazy import: these routers import this one.
+    from open_webui.retrieval import relrag_reindex_jobs
     from open_webui.routers.knowledge import reindex_knowledge_file_vectors, reindex_knowledge_metadata_vectors
     from open_webui.routers.memories import reindex_memory_vectors
 
@@ -3094,14 +3114,16 @@ async def reindex_all_vectors(request: Request, user) -> None:
     stage = None
     status = 'failed'
     try:
-        for stage, reindex in (
-            ('memories', reindex_memory_vectors),
-            ('knowledge_metadata', reindex_knowledge_metadata_vectors),
-            ('knowledge_files', reindex_knowledge_file_vectors),
-            ('unlinked_files', reindex_unlinked_file_vectors),
-        ):
-            await report(stage)
-            await reindex(request, user, progress=partial(report, stage))
+        # Serialize the upstream socket job with durable RelRAG jobs on every instance.
+        async with asynccontextmanager(relrag_reindex_jobs.reserve_inline)(user):
+            for stage, reindex in (
+                ('memories', reindex_memory_vectors),
+                ('knowledge_metadata', reindex_knowledge_metadata_vectors),
+                ('knowledge_files', reindex_knowledge_file_vectors),
+                ('unlinked_files', reindex_unlinked_file_vectors),
+            ):
+                await report(stage)
+                await reindex(request, user, progress=partial(report, stage))
         status = 'done'
     except asyncio.CancelledError:
         status = 'stopped'
@@ -3217,6 +3239,30 @@ async def reset_vector_db(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ) -> bool:
+    # Keep on upgrade. Global reset also removes the Open WebUI KB rows.
+    from open_webui.config import RELRAG_MANAGED_STORAGE, RELRAG_S3_COLLECTION_ID
+
+    if RELRAG_MANAGED_STORAGE or RELRAG_S3_COLLECTION_ID:
+        from open_webui.retrieval.relrag_managed import is_relrag_collection
+        from open_webui.routers.knowledge import (
+            _prepare_file_removals,
+            _verify_knowledge_write_access,
+            is_relrag_managed_knowledge,
+        )
+
+        managed = []
+        for kb in await Knowledges.get_knowledge_bases(db=db):
+            if is_relrag_managed_knowledge(kb):
+                managed.append(kb)
+            elif is_relrag_collection(kb.meta, RELRAG_S3_COLLECTION_ID):
+                raise HTTPException(409, 'RelRAG storage is read-only.')
+        # Verify every grant before the first remote write.
+        for kb in managed:
+            await _verify_knowledge_write_access(kb.id, user, db)
+            await Knowledges.get_membership_file_names(kb.id, db=db)
+        for kb in managed:
+            files = await Knowledges.get_files_by_id(kb.id, db=db, strict=True)
+            await _prepare_file_removals(kb, files, user, db, delete_files=False, batch=True)
     await ASYNC_VECTOR_DB_CLIENT.reset()
     await Knowledges.delete_all_knowledge(db=db)
     await publish_event(
@@ -3311,12 +3357,19 @@ async def process_files_batch(
         try:
             # Ownership check: verify the requesting user owns the file or is an admin
             db_file = await Files.get_file_by_id(file.id, db=db)
-            if not db_file:
+            if not db_file or relrag_chat.hidden(db_file, user.id):
                 file_errors.append(
                     BatchProcessFilesResult(
                         file_id=file.id,
                         status='failed',
                         error='File not found',
+                    )
+                )
+                continue
+            if relrag_chat.is_private(db_file) or _managed_index(db_file):
+                file_errors.append(
+                    BatchProcessFilesResult(
+                        file_id=file.id, status='failed', error='Upload a separate copy to a native knowledge base.'
                     )
                 )
                 continue

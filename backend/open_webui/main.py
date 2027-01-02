@@ -491,6 +491,9 @@ async def lifespan(app: FastAPI):
         sio.manager_initialized = True
         sio.manager.initialize()
 
+    from open_webui.retrieval.relrag_trash import clean_expired_metadata
+
+    app.state.relrag_metadata_cleanup = asyncio.create_task(clean_expired_metadata())
     app.state.periodic_socket_authentication = asyncio.create_task(periodic_socket_authentication())
     app.state.periodic_usage_pool_cleanup = asyncio.create_task(periodic_usage_pool_cleanup())
     app.state.periodic_session_pool_cleanup = asyncio.create_task(periodic_session_pool_cleanup())
@@ -572,7 +575,11 @@ async def lifespan(app: FastAPI):
     app.state.startup_complete = True
     await publish_event(request, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
 
-    yield
+    # Keep on upgrade. Recover abandoned admin jobs even when nobody opens Settings.
+    from open_webui.retrieval import relrag_reindex_jobs
+
+    async with relrag_reindex_jobs.monitor(app):
+        yield
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
     await app_connections.close()
@@ -594,6 +601,7 @@ async def lifespan(app: FastAPI):
     if hasattr(app.state, 'periodic_malloc_trim'):
         app.state.periodic_malloc_trim.cancel()
 
+    app.state.relrag_metadata_cleanup.cancel()
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()

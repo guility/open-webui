@@ -552,6 +552,7 @@ type Settings = {
 	folderSections?: FolderListSection[];
 
 	defaultUploadContext?: 'full' | 'focused';
+	documentCitationStyle?: 'gost' | 'apa' | 'ieee';
 
 	system?: string;
 	seed?: number;
